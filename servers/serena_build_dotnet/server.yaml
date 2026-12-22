@@ -1,0 +1,102 @@
+{
+  "name": "serena_build_dotnet",
+  "host": "127.0.0.1",
+  "port": 9123,
+  "path": "/mcp",
+  "transport": "stdio",
+  "proxy_mode": "streamable-http",
+  "image": {
+    "reference": "ylan-mcp/serena-dotnet:2.1.0",
+    "id": "sha256:d116e56f3109e4f86746c7d0cea2e2af709c17abce6f8b30f6c97df262659552"
+  },
+  "resources": {
+    "memory_mib": 4096,
+    "cpu_millis": 2000,
+    "user": "1000:1000"
+  },
+  "network": "bridge",
+  "permission_profile": "profile.json",
+  "helpers": {
+    "dns": {
+      "image": {
+        "reference": "ylan-mcp/dns:1",
+        "id": "sha256:8b96bc23f7aa7115304970688a5ed8bfe3cb53b4f8e611da9fe9181c103720e8"
+      },
+      "resources": {
+        "memory_mib": 128,
+        "cpu_millis": 250,
+        "user": "65532:65532"
+      }
+    },
+    "egress": {
+      "image": {
+        "reference": "envoyproxy/envoy:distroless-v1.39.1@sha256:eb2c01c13125d1629637cb4e4cce7207009fb7cc2c8027f9742758549d15b6f4",
+        "id": "sha256:eb2c01c13125d1629637cb4e4cce7207009fb7cc2c8027f9742758549d15b6f4"
+      },
+      "resources": {
+        "memory_mib": 256,
+        "cpu_millis": 500,
+        "user": "65532:65532"
+      }
+    }
+  },
+  "mounts": [
+    {
+      "source": "workspace/serena_build_dotnet/project",
+      "target": "/project",
+      "read_only": false
+    },
+    {
+      "source": "workspace/serena_build_dotnet/serena-home",
+      "target": "/serena-home",
+      "read_only": false
+    }
+  ],
+  "copies": [
+    {
+      "source": "samples/dotnet",
+      "destination": "workspace/serena_build_dotnet/project"
+    }
+  ],
+  "environment": {
+    "PROJECT_NAME": "serena_build_dotnet",
+    "PROJECT_LANGUAGE": "csharp",
+    "PROJECT_READ_ONLY": "false",
+    "PROJECT_RESTORE_TARGET": "Sample.slnx"
+  },
+  "secrets": {},
+  "args": [
+    "/etc/serena/build.yml",
+    "240"
+  ],
+  "profiles": {
+    "read": {
+      "tools": [
+        "get_symbols_overview",
+        "find_symbol",
+        "find_referencing_symbols",
+        "find_implementations",
+        "find_declaration",
+        "get_diagnostics_for_file",
+        "read_file",
+        "list_dir",
+        "find_file",
+        "search_for_pattern"
+      ]
+    },
+    "edit": {
+      "effect": "compute",
+      "tools": [
+        "replace_symbol_body",
+        "insert_after_symbol",
+        "insert_before_symbol",
+        "rename_symbol",
+        "safe_delete_symbol",
+        "replace_content",
+        "create_text_file",
+        "execute_shell_command"
+      ]
+    }
+  },
+  "call_timeout_s": 300
+}

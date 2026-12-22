@@ -1,0 +1,473 @@
+#!/usr/bin/env python3
+"""Apply reviewed YLAN MCP manifests using the policy-enforcing ToolHive build."""
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parent.parent
+LOCAL = ROOT / '.local'
+OWNER = 'sha256:' + hashlib.sha256(os.fsencode(ROOT)).hexdigest()
+# ToolHive atomically publishes state via hardlinks. WSL DrvFS cannot support
+# this reliably, so keep private runtime state on the Linux filesystem.
+STATE = Path(os.environ.get('YLAN_MCP_STATE_DIR', Path.home() / '.local/state/ylan-mcp' / OWNER[7:23])).resolve()
+NAME = re.compile(r'[a-z][a-z0-9_]{0,23}\Z')
+DIGEST = re.compile(r'sha256:[0-9a-f]{64}\Z')
+IDENT = re.compile(r'[A-Za-z_][A-Za-z0-9_]*\Z')
+SENSITIVE = re.compile(r'password|passwd|secret|token|credential|api[_-]?key|private[_-]?key|authorization', re.I)
+SECRET_VALUE = re.compile(r'-----BEGIN .*PRIVATE KEY-----|(?:AKIA|ASIA)[A-Z0-9]{16}|(?:ghp_|github_pat_|sk-[A-Za-z0-9_-]{8})|://[^/\s:@]+:[^/\s@]+@', re.I)
+ENV = os.environ.copy()
+ENV.update(TOOLHIVE_SKIP_UPDATE_CHECK='true', TOOLHIVE_USAGE_METRICS_ENABLED='false',
+           TOOLHIVE_NETWORK_PROXY='envoy', XDG_CONFIG_HOME=str(STATE / 'config'),
+           XDG_DATA_HOME=str(STATE / 'data'), XDG_STATE_HOME=str(STATE / 'state'),
+           XDG_CACHE_HOME=str(STATE / 'cache'))
+ENV.pop('TOOLHIVE_ENVOY_IMAGE', None)
+ENV.pop('TOOLHIVE_EGRESS_IMAGE', None)
+ENV.pop('YLAN_CONTAINER_POLICY', None)
+# WSL Docker installations may have an unusable Docker Desktop credential helper.
+ENV.setdefault('DOCKER_CONFIG', str(LOCAL / 'docker-config'))
+THV = str(STATE / 'bin/thv')
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def run(argv, *, capture=False, check=True, policy=None):
+    env = ENV.copy()
+    if policy is not None:
+        env['YLAN_CONTAINER_POLICY'] = json.dumps(policy, separators=(',', ':'))
+    result = subprocess.run(argv, env=env, cwd=ROOT, text=True, check=False,
+                            capture_output=capture)
+    if check and result.returncode:
+        if capture and result.stderr:
+            print(result.stderr.strip(), file=sys.stderr)
+        result.check_returncode()
+    return result
+
+
+def read_json(path):
+    # JSON syntax is a subset of YAML 1.2 and needs no third-party parser.
+    return json.loads(path.read_text())
+
+
+def sha(data):
+    return 'sha256:' + hashlib.sha256(data).hexdigest()
+
+
+def safe_path(value, allowed, *, exists=False):
+    require(isinstance(value, str) and ':' not in value and '\x00' not in value,
+            'invalid host path')
+    rel = Path(value)
+    require(not rel.is_absolute() and '..' not in rel.parts, f'unsafe path {value}')
+    path = ROOT / rel
+    require(any(path.is_relative_to(base) and path != base for base in allowed),
+            f'path outside permitted directories: {value}')
+    # Reject symlink traversal at every existing path component.
+    require(path.resolve() == path, f'symlink path {value}')
+    if exists:
+        require(path.is_dir(), f'missing directory {value}')
+    return path
+
+
+def check_tree(path):
+    for item in path.rglob('*'):
+        name = item.name.lower()
+        require(not item.is_symlink() and (item.is_dir() or item.is_file()),
+                f'unsafe mount entry {item.relative_to(ROOT)}')
+        require(name not in {'.git', '.ssh', '.aws', '.docker', '.netrc', '.npmrc', '.pypirc',
+                             'credentials', 'id_rsa', 'id_ed25519', 'docker.sock'}
+                and not name.startswith('.env') and not name.endswith(('.key', '.pem', '.pfx', '.p12')),
+                f'credential-like mount entry {item.relative_to(ROOT)}')
+        if item.is_file():
+            require(item.stat().st_nlink == 1, f'hard-linked mount entry {item.relative_to(ROOT)}')
+
+
+def image_spec(spec, where, allow_unlocked):
+    require(set(spec) == {'reference', 'id'}, f'{where}: invalid image fields')
+    ref = spec['reference']
+    require(isinstance(ref, str) and re.fullmatch(r'[a-zA-Z0-9._/:@-]+', ref) and ':' in ref
+            and not ref.endswith(':latest'), f'{where}: image must have explicit version/digest')
+    require((allow_unlocked and spec['id'] is None) or
+            isinstance(spec['id'], str) and DIGEST.fullmatch(spec['id']),
+            f'{where}: missing/invalid image ID; build or load the reviewed image')
+
+
+def resource_spec(spec):
+    require(set(spec) == {'memory_mib', 'cpu_millis', 'user'} and
+            type(spec['memory_mib']) is int and spec['memory_mib'] > 0 and
+            type(spec['cpu_millis']) is int and spec['cpu_millis'] > 0 and
+            isinstance(spec['user'], str) and re.fullmatch(r'[1-9]\d*:[1-9]\d*', spec['user']),
+            'invalid non-root resource specification')
+
+
+def tool_list(manifest):
+    return [tool for profile in manifest['profiles'].values() for tool in profile['tools']]
+
+
+def load_manifests(*, allow_unlocked=False):
+    manifests = {}
+    ports = set()
+    required = {'name', 'host', 'port', 'path', 'transport', 'proxy_mode', 'image', 'resources',
+                'network', 'permission_profile', 'helpers', 'mounts', 'copies', 'environment',
+                'secrets', 'args', 'profiles', 'call_timeout_s'}
+    for path in sorted((ROOT / 'servers').glob('*/server.yaml')):
+        require(path.resolve() == path, f'symlink manifest {path}')
+        m = read_json(path)
+        require(set(m) == required, f'{path}: unknown or missing manifest fields')
+        name = m['name']
+        require(isinstance(name, str) and NAME.fullmatch(name) and path.parent.name == name,
+                f'{path}: invalid server name')
+        require(name not in manifests and type(m['port']) is int and 9100 <= m['port'] <= 9199
+                and m['port'] not in ports, f'{name}: duplicate or invalid port/name')
+        ports.add(m['port'])
+        require((m['host'], m['path'], m['transport'], m['proxy_mode']) ==
+                ('127.0.0.1', '/mcp', 'stdio', 'streamable-http'), f'{name}: unsafe transport')
+        image_spec(m['image'], name, allow_unlocked)
+        resource_spec(m['resources'])
+        require(m['network'] in ('none', 'bridge'), f'{name}: invalid network mode')
+        profile_path = path.parent / m['permission_profile']
+        require(profile_path == profile_path.resolve() and profile_path.parent == path.parent,
+                f'{name}: invalid permission profile path')
+        profile = read_json(profile_path)
+        require(set(profile) == {'read', 'write', 'privileged', 'network'} and
+                profile['read'] == profile['write'] == [] and profile['privileged'] is False,
+                f'{name}: permission profile must use manifest mounts only')
+        require(set(profile['network']) == {'outbound'}, f'{name}: invalid network profile')
+        outbound = profile['network']['outbound']
+        require(set(outbound) == {'insecure_allow_all', 'allow_host', 'allow_port'} and
+                outbound['insecure_allow_all'] is False, f'{name}: unrestricted egress')
+        hosts, ports_out = outbound['allow_host'], outbound['allow_port']
+        require(isinstance(hosts, list) and isinstance(ports_out, list) and
+                all(isinstance(h, str) and re.fullmatch(r'\.?[a-z0-9-]+(?:\.[a-z0-9-]+)+', h)
+                    and not re.fullmatch(r'[0-9.]+', h) for h in hosts) and
+                (hosts and ports_out == [443] or not hosts and not ports_out),
+                f'{name}: egress requires explicit DNS hosts and HTTPS')
+        require((m['network'] == 'bridge') == bool(hosts), f'{name}: use none for disconnected stdio')
+        helpers = m['helpers']
+        require(set(helpers) == ({'dns', 'egress'} if hosts else set()), f'{name}: missing/extra helpers')
+        for role, helper in helpers.items():
+            require(set(helper) == {'image', 'resources'}, f'{name}: invalid helper')
+            image_spec(helper['image'], f'{name}-{role}', allow_unlocked)
+            resource_spec(helper['resources'])
+        require(not hosts or helpers['dns']['image']['reference'] == 'ylan-mcp/dns:1',
+                f'{name}: expected restricted DNS image')
+        require(not hosts or '@sha256:' in helpers['egress']['image']['reference'],
+                f'{name}: Envoy must have a registry digest')
+        work = ROOT / 'workspace' / name
+        for copy in m['copies']:
+            require(set(copy) == {'source', 'destination'}, f'{name}: invalid copy entry')
+            safe_path(copy['source'], [ROOT / 'samples'], exists=True)
+            safe_path(copy['destination'], [work])
+        destinations = set()
+        for mount in m['mounts']:
+            require(set(mount) == {'source', 'target', 'read_only'} and type(mount['read_only']) is bool,
+                    f'{name}: invalid mount')
+            allowed = [work, ROOT / 'samples'] if mount['read_only'] else [work]
+            safe_path(mount['source'], allowed)
+            target = PurePosixPath(mount['target'])
+            require(target.is_absolute() and len(target.parts) == 2 and target.name not in
+                    {'root', 'home', 'proc', 'sys', 'dev', 'etc', 'run', 'var', 'usr', 'bin', 'lib', 'tmp'}
+                    and target not in destinations, f'{name}: unsafe mount target')
+            destinations.add(target)
+        require(isinstance(m['environment'], dict) and isinstance(m['secrets'], dict), f'{name}: invalid env')
+        for key, value in m['environment'].items():
+            require(IDENT.fullmatch(key) and not SENSITIVE.search(key) and not key.startswith(('AWS_', 'SSH_', 'DOCKER_', 'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY')) and
+                    isinstance(value, str) and not SECRET_VALUE.search(value) and '\x00' not in value,
+                    f'{name}: sensitive/invalid environment key {key}; use secret references')
+        for key, value in m['secrets'].items():
+            require(IDENT.fullmatch(key) and key not in m['environment'] and
+                    isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9_.-]+', value),
+                    f'{name}: secrets must be ToolHive secret names')
+        require(isinstance(m['args'], list) and all(isinstance(arg, str) and not SECRET_VALUE.search(arg) and
+                not (arg.startswith('--') and SENSITIVE.search(arg)) and '\x00' not in arg for arg in m['args']),
+                f'{name}: suspicious literal secret or invalid argument')
+        require(isinstance(m['profiles'], dict) and m['profiles'], f'{name}: missing profiles')
+        for profile_name, p in m['profiles'].items():
+            require(NAME.fullmatch(profile_name) and set(p) in ({'tools'}, {'tools', 'effect'}) and
+                    p.get('effect', 'read') == ('compute' if 'effect' in p else 'read') and
+                    isinstance(p['tools'], list) and p['tools'] and all(IDENT.fullmatch(t) for t in p['tools']),
+                    f'{name}: invalid tool profile')
+        tools = tool_list(m)
+        require(len(set(tools)) == len(tools) and type(m['call_timeout_s']) is int and m['call_timeout_s'] > 0,
+                f'{name}: duplicate tools or invalid timeout')
+        m['_file'] = path
+        m['_profile'] = profile_path
+        m['_revision'] = sha(path.read_bytes() + profile_path.read_bytes() + Path(__file__).read_bytes() + (ROOT / 'patches/toolhive-v0.81.0.patch').read_bytes())
+        manifests[name] = m
+    require(manifests, 'no server manifests found')
+    return manifests
+
+
+def image_id(reference):
+    return run(['docker', 'image', 'inspect', '--format', '{{.Id}}', reference], capture=True).stdout.strip()
+
+
+def policy_for(m):
+    pairs = {m['name']: (m['image'], m['resources'])}
+    pairs.update({m['name'] + '-' + role: (helper['image'], helper['resources'])
+                  for role, helper in m['helpers'].items()})
+    policy = {}
+    for name, (image, resources) in pairs.items():
+        image_spec(image, name, False)
+        actual_id = image_id(image['reference'])
+        require(actual_id == image['id'], f'{name}: image ID differs from reviewed manifest ({actual_id})')
+        policy[name] = dict(image=image['reference'], id=image['id'], user=resources['user'],
+                            memory=resources['memory_mib'] * 1024**2, nano_cpus=resources['cpu_millis'] * 10**6,
+                            owner=OWNER, revision=m['_revision'])
+    return policy
+
+
+def prepare(m):
+    for copy in m['copies']:
+        src, dest = ROOT / copy['source'], ROOT / copy['destination']
+        check_tree(src)
+        if not dest.exists():
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=dest.parent) as temp:
+                target = Path(temp) / 'project'
+                shutil.copytree(src, target)
+                target.rename(dest)
+    for mount in m['mounts']:
+        src = ROOT / mount['source']
+        if not mount['read_only']:
+            src.mkdir(parents=True, exist_ok=True)
+        require(src.is_dir() and src.resolve() == src, f'missing or unsafe mount {src}')
+        check_tree(src)
+
+
+def workload_list():
+    result = run([THV, 'list', '--all', '--format', 'json'], capture=True)
+    return {w['name']: w for w in json.loads(result.stdout)}
+
+
+def inspect_container(name):
+    result = run(['docker', 'container', 'inspect', name], capture=True, check=False)
+    if result.returncode:
+        require('No such' in result.stderr, f'Docker inspection failed for {name}: {result.stderr.strip()}')
+        return None
+    return json.loads(result.stdout)[0]
+
+
+def check_ownership(m, policy):
+    # Include both helper suffixes even for disconnected workloads, to detect stale
+    # or conflicting names left over from previous manifest revisions.
+    for name in {*policy, m['name'], m['name'] + '-dns', m['name'] + '-egress', m['name'] + '-ingress'}:
+        container = inspect_container(name)
+        if container:
+            require(container['Config']['Labels'].get('ylan-mcp.owner') == OWNER,
+                    f'{name}: refusing to touch an unrelated Docker container')
+
+
+def verify(m, policy):
+    for name, desired in policy.items():
+        container = inspect_container(name)
+        require(container and container['State']['Status'] == 'running' and not container['State']['Restarting']
+                and not container['State']['OOMKilled'], f'{name}: container not healthy/running')
+        config, host = container['Config'], container['HostConfig']
+        require(container['Image'] == desired['id'] and config['User'] == desired['user'] and
+                config['Labels'].get('ylan-mcp.owner') == OWNER and
+                config['Labels'].get('ylan-mcp.revision') == m['_revision'] and
+                host['Memory'] == host['MemorySwap'] == desired['memory'] and host['NanoCpus'] == desired['nano_cpus'] and
+                not host['Privileged'] and host['CapDrop'] == ['ALL'] and
+                any(opt in ('no-new-privileges', 'no-new-privileges:true') for opt in host['SecurityOpt']) and
+                not host['PortBindings'], f'{name}: effective container policy differs from manifest')
+        expected = {(str(ROOT / v['source']), v['target'], not v['read_only']) for v in m['mounts']} if name == m['name'] else set()
+        actual = {(v['Source'], v['Destination'], v['RW']) for v in container['Mounts']}
+        require(actual == expected, f'{name}: unexpected bind or volume mounts: {actual - expected}')
+        if name == m['name']:
+            networks = set(container['NetworkSettings']['Networks'])
+            expected_networks = {'none'} if m['network'] == 'none' else {f'toolhive-{name}-internal'}
+            require(networks == expected_networks, f'{name}: unexpected networks {networks}')
+            if m['network'] == 'bridge':
+                network = json.loads(run(['docker', 'network', 'inspect', f'toolhive-{name}-internal'], capture=True).stdout)[0]
+                require(network['Internal'] and network['Options'].get('com.docker.network.bridge.gateway_mode_ipv4') == 'isolated',
+                        f'{name}: bridge is not isolated')
+    listeners = run(['ss', '-ltnp'], capture=True).stdout.splitlines()
+    addresses = {line.split()[3] for line in listeners if len(line.split()) > 4 and line.split()[3].endswith(f':{m["port"]}')}
+    require(addresses == {f'127.0.0.1:{m["port"]}'}, f'{m["name"]}: wrong endpoint listeners {addresses}')
+    with socket.create_connection((m['host'], m['port']), timeout=3):
+        pass
+    ready = run([THV, 'mcp', 'check', '--server', f'http://{m["host"]}:{m["port"]}{m["path"]}',
+                 '--transport', 'streamable-http', '--timeout', '8s'], capture=True, check=False)
+    require(ready.returncode == 0, f'{m["name"]}: MCP initialize failed: {ready.stderr.strip()}')
+
+
+def stop(m, *, remove=False):
+    name = m['name']
+    check_ownership(m, {})
+    if name in workload_list():
+        run([THV, 'stop', name], check=False)
+        if remove:
+            run([THV, 'rm', name])
+    # Recover only owned orphan containers, including auxiliary containers
+    # whose ToolHive operation was interrupted.
+    for candidate in (name, name+'-dns', name+'-egress', name+'-ingress'):
+        container = inspect_container(candidate)
+        if container:
+            if remove:
+                run(['docker', 'rm', '-f', candidate])
+            elif container['State']['Running']:
+                run(['docker', 'stop', candidate])
+
+
+def apply(m):
+    name = m['name']
+    policy = policy_for(m)
+    check_ownership(m, policy)
+    prepare(m)
+    existing = workload_list().get(name)
+    if existing and existing['status'] == 'running':
+        try:
+            verify(m, policy)
+            print(f'{name}: already applied', flush=True)
+            return
+        except (ValueError, OSError):
+            pass
+    if existing or any(inspect_container(n) for n in policy):
+        stop(m, remove=True)
+    # Refuse occupied ports before asking ToolHive to spawn the proxy.
+    with socket.socket() as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind((m['host'], m['port']))
+    args = [THV, 'run', '--name', name, '--group', 'default', '--host', m['host'],
+            '--proxy-port', str(m['port']), '--transport', m['transport'], '--proxy-mode', m['proxy_mode'],
+            '--network', m['network'], '--isolate-network=true', '--permission-profile',
+            'none' if m['network'] == 'none' else str(m['_profile']), '--ignore-globally=false',
+            '--otel-metrics-enabled=false', '--otel-tracing-enabled=false', '--otel-metrics-on-transport-port=false']
+    for tool in tool_list(m):
+        args += ['--tools', tool]
+    for mount in m['mounts']:
+        args += ['--volume', f'{ROOT / mount["source"]}:{mount["target"]}' + (':ro' if mount['read_only'] else '')]
+    for key, value in m['environment'].items():
+        args += ['--env', f'{key}={value}']
+    for key, value in m['secrets'].items():
+        args += ['--secret', f'{value},target={key}']
+    start = time.monotonic()
+    try:
+        run(args + [m['image']['reference'], '--', *m['args']], policy=policy)
+        deadline = start + max(120, m['call_timeout_s'])
+        while time.monotonic() < deadline:
+            try:
+                verify(m, policy)
+                print(f'{name}: applied in {time.monotonic()-start:.2f}s', flush=True)
+                return
+            except (ValueError, OSError) as exc:
+                last = exc
+                time.sleep(1)
+        raise ValueError(f'{name}: readiness failed: {last}')
+    except BaseException:
+        # Clean up only this manifest's workload when deployment fails.
+        try:
+            stop(m, remove=True)
+        except Exception as exc:
+            print(f'{name}: cleanup failed: {exc}', file=sys.stderr)
+        raise
+
+
+def snippet(m):
+    # JSON flow sequences are valid YAML and safely escape arbitrary tool names.
+    lines = [f'{m["name"]}:', f'  url: http://{m["host"]}:{m["port"]}{m["path"]}', '  profiles:']
+    for name, profile in m['profiles'].items():
+        lines.append(f'    {name}:')
+        if 'effect' in profile:
+            lines.append(f'      effect: {profile["effect"]}')
+        lines.append(f'      tools: {json.dumps(profile["tools"])}')
+    lines.append(f'  call_timeout_s: {m["call_timeout_s"]}')
+    return '\n'.join(lines) + '\n'
+
+
+def generate(manifests):
+    lines = ['# MCP ports', '', 'Generated from `servers/*/server.yaml` by `bin/mcpctl generate`.', '',
+             '| Server | URL | Memory / CPU |', '| --- | --- | --- |']
+    for m in sorted(manifests.values(), key=lambda item: item['port']):
+        (ROOT / 'ylan' / f'{m["name"]}.yaml').write_text(snippet(m))
+        r = m['resources']
+        lines.append(f'| `{m["name"]}` | `http://127.0.0.1:{m["port"]}/mcp` | {r["memory_mib"]} MiB / {r["cpu_millis"]/1000:g} cores |')
+    (ROOT / 'ports.md').write_text('\n'.join(lines) + '\n')
+
+
+def lock_images(selected):
+    updates = []
+    for m in selected:
+        raw = read_json(m['_file'])
+        for spec in [raw['image'], *(h['image'] for h in raw['helpers'].values())]:
+            spec['id'] = image_id(spec['reference'])
+            image_spec(spec, m['name'], False)
+        updates.append((m, raw))
+    for m, raw in updates:
+        temp = m['_file'].with_suffix('.yaml.tmp')
+        temp.write_text(json.dumps(raw, indent=2) + '\n')
+        temp.replace(m['_file'])
+        print(f'{m["name"]}: recorded local image IDs')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('command', choices=['apply', 'stop', 'status', 'logs', 'snippet', 'verify', 'validate', 'generate', 'lock-images'])
+    parser.add_argument('server', nargs='?')
+    args = parser.parse_args()
+    manifests = load_manifests(allow_unlocked=args.command != 'validate')
+    require(args.server is None or args.server in manifests, 'unknown server')
+    selected = [manifests[args.server]] if args.server else list(manifests.values())
+    if args.command == 'validate':
+        print(f'{len(manifests)} manifests valid')
+        return
+    if args.command == 'snippet':
+        for m in selected:
+            print(snippet(m), end='')
+        return
+    if args.command == 'generate':
+        generate(manifests)
+        return
+    LOCAL.mkdir(exist_ok=True)
+    STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    docker_config = Path(ENV['DOCKER_CONFIG'])
+    if not os.environ.get('DOCKER_CONFIG'):
+        docker_config.mkdir(exist_ok=True)
+        if not (docker_config / 'config.json').exists():
+            (docker_config / 'config.json').write_text('{}\n')
+    with (STATE / 'apply.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if args.command == 'lock-images':
+            lock_images(selected)
+            return
+        require(Path(THV).is_file(), 'run bin/install-toolhive.sh first')
+        version = run([THV, 'version'], capture=True).stdout
+        require('v0.81.0-ylan.1' in version, 'expected patched ToolHive v0.81.0-ylan.1')
+        if args.command == 'status':
+            workloads = workload_list()
+            print(json.dumps([workloads.get(m['name'], {'name': m['name'], 'status': 'absent'}) for m in selected], indent=2))
+        elif args.command == 'logs':
+            require(args.server, 'logs requires a server name')
+            run([THV, 'logs', args.server], check=False)
+            run([THV, 'logs', args.server, '--proxy'], check=False)
+        else:
+            for m in selected:
+                if args.command == 'apply':
+                    apply(m)
+                elif args.command == 'stop':
+                    stop(m)
+                elif args.command == 'verify':
+                    verify(m, policy_for(m))
+                    print(f'{m["name"]}: verified')
+            if args.command == 'apply':
+                generate(manifests)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (ValueError, OSError, subprocess.CalledProcessError, KeyError, TypeError) as exc:
+        print(f'mcpctl: {exc}', file=sys.stderr)
+        sys.exit(1)

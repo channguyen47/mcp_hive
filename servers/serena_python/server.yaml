@@ -1,0 +1,60 @@
+{
+  "name": "serena_python",
+  "host": "127.0.0.1",
+  "port": 9121,
+  "path": "/mcp",
+  "transport": "stdio",
+  "proxy_mode": "streamable-http",
+  "image": {
+    "reference": "ylan-mcp/serena-python:2.1.0",
+    "id": "sha256:26e9cbed300dd233d36edb196120e55c12ffb3025b6e31ab4f9b91e0cacd6a0f"
+  },
+  "resources": {
+    "memory_mib": 1024,
+    "cpu_millis": 1000,
+    "user": "1000:1000"
+  },
+  "network": "none",
+  "permission_profile": "profile.json",
+  "helpers": {},
+  "mounts": [
+    {
+      "source": "samples/python",
+      "target": "/project",
+      "read_only": true
+    },
+    {
+      "source": "workspace/serena_python/serena-home",
+      "target": "/serena-home",
+      "read_only": false
+    }
+  ],
+  "copies": [],
+  "environment": {
+    "PROJECT_NAME": "serena_python",
+    "PROJECT_LANGUAGE": "python",
+    "PROJECT_READ_ONLY": "true"
+  },
+  "secrets": {},
+  "args": [
+    "/etc/serena/read.yml",
+    "120"
+  ],
+  "profiles": {
+    "read": {
+      "tools": [
+        "get_symbols_overview",
+        "find_symbol",
+        "find_referencing_symbols",
+        "find_implementations",
+        "find_declaration",
+        "get_diagnostics_for_file",
+        "read_file",
+        "list_dir",
+        "find_file",
+        "search_for_pattern"
+      ]
+    }
+  },
+  "call_timeout_s": 120
+}

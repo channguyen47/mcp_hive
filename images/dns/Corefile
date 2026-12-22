@@ -1,0 +1,8 @@
+.:53 {
+    # Docker's embedded DNS resolves attached-container names. Refuse external
+    # DNS queries to prevent bypasses and DNS-based data exfiltration.
+    template ANY ANY . {
+        rcode REFUSED
+    }
+    errors
+}

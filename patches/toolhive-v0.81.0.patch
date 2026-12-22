@@ -1,0 +1,277 @@
+--- a/pkg/container/docker/client.go
++++ b/pkg/container/docker/client.go
+@@ -39,7 +39,7 @@
+ )
+ 
+ // DnsImage is the default DNS image used for network permissions
+-const DnsImage = "dockurr/dnsmasq:latest"
++const DnsImage = "ylan-mcp/dns:1"
+ 
+ // RuntimeName is the name identifier for the Docker runtime
+ const RuntimeName = "docker"
+@@ -1075,7 +1075,7 @@
+ // compareBasicConfig compares basic container configuration (image, command, env vars, labels, stdio settings)
+ func compareBasicConfig(existing *container.InspectResponse, desired *container.Config) bool {
+ 	// Compare image
+-	if existing.Config.Image != desired.Image {
++	if existing.Config.Image != desired.Image || existing.Config.User != desired.User {
+ 		return false
+ 	}
+ 
+@@ -1154,6 +1154,10 @@
+ // compareHostConfig compares host configuration (network mode, capabilities, security options,
+ // privileged mode, read-only rootfs, restart policy)
+ func compareHostConfig(existing *container.InspectResponse, desired *container.HostConfig) bool {
++	if existing.HostConfig.Memory != desired.Memory || existing.HostConfig.MemorySwap != desired.MemorySwap ||
++		existing.HostConfig.NanoCPUs != desired.NanoCPUs {
++		return false
++	}
+ 	// Compare network mode
+ 	if string(existing.HostConfig.NetworkMode) != string(desired.NetworkMode) {
+ 		return false
+@@ -1311,6 +1315,9 @@
+ 		return false, NewContainerError(err, containerID, fmt.Sprintf("failed to inspect container: %v", err))
+ 	}
+ 	info := inspectResult.Container
++	if info.Config.Labels["ylan-mcp.owner"] != desiredConfig.Labels["ylan-mcp.owner"] {
++		return false, fmt.Errorf("refusing to reuse or replace container owned by another project: %s", containerID)
++	}
+ 
+ 	// Compare configurations
+ 	if compareContainerConfig(&info, desiredConfig, desiredHostConfig) {
+@@ -1772,6 +1779,9 @@
+ 	hostConfig *container.HostConfig,
+ 	endpointsConfig map[string]*network.EndpointSettings,
+ ) (string, error) {
++	if err := enforceYLANPolicy(containerName, config, hostConfig); err != nil {
++		return "", err
++	}
+ 	existingID, err := c.findExistingContainer(ctx, containerName)
+ 	if err != nil {
+ 		return "", err
+@@ -1861,17 +1871,8 @@
+ 	lb.AddStandardLabels(dnsLabels, dnsContainerName, dnsContainerName, "stdio", 80)
+ 	dnsLabels[ToolhiveAuxiliaryWorkloadLabel] = LabelValueTrue
+ 
+-	// pull the dns image if it is not already pulled
+-	err := c.imageManager.PullImage(ctx, DnsImage)
+-	if err != nil {
+-		// Check if the DNS image exists locally before failing
+-		_, inspectErr := c.client.ImageInspect(ctx, DnsImage)
+-		if inspectErr == nil {
+-			slog.Debug("dns image exists locally, continuing despite pull failure", "image", DnsImage)
+-		} else {
+-			return "", "", fmt.Errorf("failed to pull DNS image: %w", err)
+-		}
+-	}
++	// The reviewed local DNS image is identified by immutable image ID by the
++	// creation policy. Do not pull any image for this local-only name.
+ 
+ 	configDns := &container.Config{
+ 		Image:        DnsImage,
+@@ -1898,7 +1899,9 @@
+ 	}
+ 
+ 	// now create the dns container
+-	dnsContainerId, err := c.createContainer(ctx, dnsContainerName, configDns, dnsHostConfig, endpointsConfig)
++	dnsEndpoints := maps.Clone(endpointsConfig)
++	delete(dnsEndpoints, "toolhive-external")
++	dnsContainerId, err := c.createContainer(ctx, dnsContainerName, configDns, dnsHostConfig, dnsEndpoints)
+ 	if err != nil {
+ 		return "", "", fmt.Errorf("failed to create dns container: %w", err)
+ 	}
+--- a/pkg/container/docker/envoy.go
++++ b/pkg/container/docker/envoy.go
+@@ -1146,9 +1146,15 @@
+ // before the MCP container caused the ingress cluster to cache a negative DNS
+ // response on Linux Docker Engine, preventing the server from ever becoming
+ // ready within the readiness window (see #5922).
+-func (*envoyProxy) SetupEgress(_ context.Context, spec proxySpec) (egressResult, error) {
++func (e *envoyProxy) SetupEgress(ctx context.Context, spec proxySpec) (egressResult, error) {
+ 	egressContainerName := fmt.Sprintf("%s-egress", spec.WorkloadName)
+-	return egressResult{EnvVars: addEgressEnvVars(nil, egressContainerName)}, nil
++	result := egressResult{EnvVars: addEgressEnvVars(nil, egressContainerName)}
++	if spec.TransportType == "stdio" {
++		if _, err := e.SetupIngress(ctx, spec, result); err != nil {
++			return egressResult{}, err
++		}
++	}
++	return result, nil
+ }
+ 
+ // SetupIngress implements networkProxy for the Envoy backend.
+@@ -1193,29 +1199,22 @@
+ 		)
+ 	}
+ 
+-	configPath, err := writeEnvoyBootstrap(bootstrap)
++	// YLAN uses stdio exclusively. Embed the public egress configuration in
++	// argv, avoiding the need to bind-mount host-generated proxy files.
++	if spec.TransportType != "stdio" {
++		return 0, fmt.Errorf("the YLAN build only supports stdio workloads")
++	}
++	configJSON, err := json.Marshal(bootstrap)
+ 	if err != nil {
+-		return 0, err
+-	}
+-	success := false
+-	defer func() {
+-		if !success {
+-			removeProxyFile(configPath)
+-		}
+-	}()
++		return 0, fmt.Errorf("failed to marshal Envoy configuration: %w", err)
++	}
+ 
+ 	envoyImage := getEnvoyImage()
+ 	//nolint:gosec // G706: envoy image name from config
+ 	slog.Debug("setting up envoy container", "name", egressContainerName, "image", envoyImage)
+ 
+-	if err := e.client.imageManager.PullImage(ctx, envoyImage); err != nil {
+-		exists, inspectErr := e.client.imageManager.ImageExists(ctx, envoyImage)
+-		if inspectErr != nil || !exists {
+-			return 0, fmt.Errorf("failed to pull envoy image: %w", err)
+-		}
+-		//nolint:gosec // G706: envoy image name from config
+-		slog.Debug("envoy image exists locally, continuing despite pull failure", "image", envoyImage)
+-	}
++	// mcpctl pre-pulls the reviewed digest; the creation policy selects its
++	// immutable local image ID. Avoid pulling or replacing it during apply.
+ 
+ 	envoyLabels := map[string]string{}
+ 	lb.AddStandardLabels(envoyLabels, egressContainerName, egressContainerName, "stdio", 80)
+@@ -1223,12 +1222,8 @@
+ 
+ 	containerConfig := &container.Config{
+ 		Image:  envoyImage,
+-		Cmd:    []string{"-c", "/etc/envoy/envoy.json"},
++		Cmd:    []string{"--config-yaml", string(configJSON)},
+ 		Labels: envoyLabels,
+-	}
+-
+-	mounts := []runtime.Mount{
+-		{Source: configPath, Target: "/etc/envoy/envoy.json", ReadOnly: true},
+ 	}
+ 
+ 	var exposedPorts map[string]struct{}
+@@ -1243,7 +1238,6 @@
+ 	}
+ 
+ 	hostConfig := &container.HostConfig{
+-		Mounts:      convertMounts(mounts),
+ 		NetworkMode: container.NetworkMode("bridge"),
+ 		SecurityOpt: []string{"label:disable"},
+ 		CapDrop:     []string{"ALL"},
+@@ -1264,6 +1258,5 @@
+ 		return 0, fmt.Errorf("failed to create envoy container: %w", err)
+ 	}
+ 
+-	success = true
+ 	return ingressPort, nil
+ }
+--- /dev/null
++++ b/pkg/container/docker/ylan_policy.go
+@@ -0,0 +1,68 @@
++// SPDX-License-Identifier: Apache-2.0
++package docker
++
++import (
++	"encoding/json"
++	"fmt"
++	"os"
++	"regexp"
++	"strings"
++
++	"github.com/moby/moby/api/types/container"
++)
++
++type ylanContainerPolicy struct {
++	Image    string `json:"image"`
++	ID       string `json:"id"`
++	User     string `json:"user"`
++	Memory   int64  `json:"memory"`
++	NanoCPUs int64  `json:"nano_cpus"`
++	Owner    string `json:"owner"`
++	Revision string `json:"revision"`
++}
++
++var ylanImageID = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
++var ylanUser = regexp.MustCompile(`^[1-9][0-9]*:[1-9][0-9]*$`)
++
++// enforceYLANPolicy runs before either a container creation or a reuse/start.
++// The manifest controller supplies a policy for every named workload and helper.
++// Use the inspected immutable image ID to avoid a tag-replacement race.
++func enforceYLANPolicy(name string, config *container.Config, host *container.HostConfig) error {
++	var policies map[string]ylanContainerPolicy
++	if err := json.Unmarshal([]byte(os.Getenv("YLAN_CONTAINER_POLICY")), &policies); err != nil {
++		return fmt.Errorf("missing or invalid YLAN container policy: %w", err)
++	}
++	p, ok := policies[name]
++	if !ok || p.Image != config.Image || !ylanImageID.MatchString(p.ID) ||
++		!ylanUser.MatchString(p.User) || !ylanImageID.MatchString(p.Owner) || !ylanImageID.MatchString(p.Revision) || p.Memory <= 0 || p.NanoCPUs <= 0 {
++		return fmt.Errorf("missing or invalid YLAN policy for container %q", name)
++	}
++	if host.Privileged || len(host.CapAdd) > 0 || string(host.NetworkMode) == "host" {
++		return fmt.Errorf("unsafe container settings for %q", name)
++	}
++	for _, bindings := range host.PortBindings {
++		for _, binding := range bindings {
++			if !binding.HostIP.IsLoopback() {
++				return fmt.Errorf("non-loopback port binding for %q", name)
++			}
++		}
++	}
++	config.Image = p.ID
++	config.User = p.User
++	if config.Labels == nil {
++		config.Labels = map[string]string{}
++	}
++	config.Labels["ylan-mcp.owner"] = p.Owner
++	config.Labels["ylan-mcp.revision"] = p.Revision
++	host.Memory = p.Memory
++	host.MemorySwap = p.Memory
++	host.NanoCPUs = p.NanoCPUs
++	host.CapDrop = []string{"ALL"}
++	for _, value := range host.SecurityOpt {
++		if strings.HasPrefix(value, "no-new-privileges") {
++			return fmt.Errorf("unexpected prior no-new-privileges option for %q", name)
++		}
++	}
++	host.SecurityOpt = append(host.SecurityOpt, "no-new-privileges:true")
++	return nil
++}
+--- a/pkg/transport/proxy/streamable/streamable_proxy.go
++++ b/pkg/transport/proxy/streamable/streamable_proxy.go
+@@ -1198,25 +1198,13 @@
+ 	}
+ 
+ 	if rev == mcp.RevisionModern {
+-		// Modern is stateless: mint a fresh routing token unconditionally and
+-		// ignore any client-supplied Mcp-Session-Id. Never fall through to the
+-		// session-lookup path below with it -- see the confidentiality note
+-		// in this function's doc comment.
+-		//
+-		// This is safe only because, in this proxy, Mcp-Session-Id has no
+-		// downstream authority: it is purely an in-process response-correlation
+-		// token (the backend is stateless stdio, unlike the transparent proxy,
+-		// which maps it to a backend-assigned SID via session metadata). If this
+-		// proxy ever gains a shared session store or a stateful backend mapping,
+-		// "ignore the client SID on Modern" must stay true -- silently reusing or
+-		// looking up a known client SID here would reopen a session-validation
+-		// bypass. See TestModernNeverReusesClientSessionIDAsRoutingToken.
+-		token, err := uuid.NewRandom()
+-		if err != nil {
+-			writeHTTPError(w, http.StatusInternalServerError, fmt.Sprintf("Failed to generate routing token: %v", err))
+-			return "", false, fmt.Errorf("generate routing token: %w", err)
+-		}
+-		return token.String(), false, nil
++		// YLAN holds a legacy initialize-based session. A modern discover probe
++		// could otherwise lock the shared stdio server into the modern protocol
++		// before YLAN initializes. Advertise the supported legacy revision so
++		// SDK clients can negotiate down without touching the backend.
++		err := &mcp.UnsupportedVersionError{Requested: mcp.MCPVersionModern, Supported: []string{"2025-11-25"}}
++		mcp.WriteClassificationError(w, req.ID.Raw(), err)
++		return "", false, err
+ 	}
+ 
+ 	// Read every carrier the authz middleware scopes tool hints by, not just the

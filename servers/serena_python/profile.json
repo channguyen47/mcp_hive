@@ -1,0 +1,12 @@
+{
+  "read": [],
+  "write": [],
+  "privileged": false,
+  "network": {
+    "outbound": {
+      "insecure_allow_all": false,
+      "allow_host": [],
+      "allow_port": []
+    }
+  }
+}

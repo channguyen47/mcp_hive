@@ -221,3 +221,9 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# YLAN MCP generated local state and disposable project copies
+/.local/
+/workspace/*
+!/workspace/.gitkeep
+/tests/.venv/

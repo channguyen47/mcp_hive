@@ -1,0 +1,17 @@
+{
+  "description": "YLAN read context",
+  "single_project": true,
+  "fixed_tools": [
+    "get_symbols_overview",
+    "find_symbol",
+    "find_referencing_symbols",
+    "find_implementations",
+    "find_declaration",
+    "get_diagnostics_for_file",
+    "read_file",
+    "list_dir",
+    "find_file",
+    "search_for_pattern"
+  ],
+  "prompt": ""
+}

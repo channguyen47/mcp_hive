@@ -1,0 +1,22 @@
+# Install a reviewed copy under /etc/systemd/system and replace the example
+# account and path with the dedicated service account/checkout on the host.
+[Unit]
+Description=Apply YLAN MCP workloads
+After=docker.service network-online.target
+Requires=docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+User=ylan-mcp
+Group=ylan-mcp
+SupplementaryGroups=docker
+WorkingDirectory=/opt/ylan-mcp
+ExecStart=/opt/ylan-mcp/bin/mcpctl apply
+ExecStop=/opt/ylan-mcp/bin/mcpctl stop
+TimeoutStartSec=1200
+TimeoutStopSec=120
+
+[Install]
+WantedBy=multi-user.target

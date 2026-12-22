@@ -1,0 +1,19 @@
+{
+  "read": [],
+  "write": [],
+  "privileged": false,
+  "network": {
+    "outbound": {
+      "insecure_allow_all": false,
+      "allow_host": [
+        "api.nuget.org",
+        "globalcdn.nuget.org",
+        "pypi.org",
+        "files.pythonhosted.org"
+      ],
+      "allow_port": [
+        443
+      ]
+    }
+  }
+}

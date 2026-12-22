@@ -1,0 +1,13 @@
+agent_interface: tools
+web_dashboard: false
+web_dashboard_open_on_launch: false
+gui_log_window: false
+trusted_project_path_patterns: []
+project_serena_folder_location: /serena-home/projects/$projectFolderName
+base_modes: []
+default_modes: []
+ls_specific_settings:
+  python:
+    ls_path: /opt/serena/bin/pyright-langserver
+
+projects: []

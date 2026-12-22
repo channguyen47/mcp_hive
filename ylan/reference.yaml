@@ -1,0 +1,6 @@
+reference:
+  url: http://127.0.0.1:9120/mcp
+  profiles:
+    read:
+      tools: ["get_current_time", "convert_time"]
+  call_timeout_s: 120

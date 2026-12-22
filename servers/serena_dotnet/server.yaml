@@ -1,0 +1,66 @@
+{
+  "name": "serena_dotnet",
+  "host": "127.0.0.1",
+  "port": 9122,
+  "path": "/mcp",
+  "transport": "stdio",
+  "proxy_mode": "streamable-http",
+  "image": {
+    "reference": "ylan-mcp/serena-dotnet:2.1.0",
+    "id": "sha256:d116e56f3109e4f86746c7d0cea2e2af709c17abce6f8b30f6c97df262659552"
+  },
+  "resources": {
+    "memory_mib": 2048,
+    "cpu_millis": 1000,
+    "user": "1000:1000"
+  },
+  "network": "none",
+  "permission_profile": "profile.json",
+  "helpers": {},
+  "mounts": [
+    {
+      "source": "workspace/serena_dotnet/project",
+      "target": "/project",
+      "read_only": false
+    },
+    {
+      "source": "workspace/serena_dotnet/serena-home",
+      "target": "/serena-home",
+      "read_only": false
+    }
+  ],
+  "copies": [
+    {
+      "source": "samples/dotnet",
+      "destination": "workspace/serena_dotnet/project"
+    }
+  ],
+  "environment": {
+    "PROJECT_NAME": "serena_dotnet",
+    "PROJECT_LANGUAGE": "csharp",
+    "PROJECT_READ_ONLY": "true",
+    "PROJECT_RESTORE_TARGET": "Sample.slnx"
+  },
+  "secrets": {},
+  "args": [
+    "/etc/serena/read.yml",
+    "120"
+  ],
+  "profiles": {
+    "read": {
+      "tools": [
+        "get_symbols_overview",
+        "find_symbol",
+        "find_referencing_symbols",
+        "find_implementations",
+        "find_declaration",
+        "get_diagnostics_for_file",
+        "read_file",
+        "list_dir",
+        "find_file",
+        "search_for_pattern"
+      ]
+    }
+  },
+  "call_timeout_s": 120
+}
