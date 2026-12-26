@@ -164,3 +164,11 @@ During initial SDK testing, ToolHive's Go readiness client negotiated the statel
 Serena's minimal config requires a `projects` key and custom contexts require a `prompt` field. The pinned Pyright 1.1.403 implements symbol overview, symbol retrieval and references, but returns `-32601` for `textDocument/implementation`. The smoke test exercises that request and verifies the implementations through references. C# Roslyn is tested independently. The .NET analysis/build images contain verified Roslyn and Dart dependencies, plus the hash-locked Python environment and NuGet package cache. The separate Dart SDK is prepared at build time but kept out of the per-project C# metadata copy.
 
 ToolHive's state file writer uses hardlinks and failed on WSL DrvFS. The installer and controller use a common private Linux state path instead. This path holds the binary, configuration and lifecycle state. It is excluded from container mounts. Container source and writable metadata directories remain in the repository.
+
+## Development server design (2026-12-26)
+
+- **Purpose.** Find out whether YLAN's local models can build, refactor and test an application end to end through MCP. One workload, `serena_dev`, holds one project and four stacks.
+- **Tiers are YLAN profiles** (`read`, `edit`, `build`) on that one server, so that all three see the same files. Separating `edit` from `build` limits what a role is offered; it is not a security boundary, since an edited project file can run code when it is built. The container is the boundary.
+- **Tokens.** ToolHive has no static-token check, but it validates JWTs. `mcpctl` signs one per server (RS256, audience = the server's name), and the pinned Envoy image serves the public key on loopback.
+- **Database.** ToolHive does not join containers to its own, so `mcpctl` starts SQL Server itself, in the workload's network namespace. It has the same hardening, plus `NET_BIND_SERVICE`, without which the kernel refuses to run `sqlservr` (it carries that file capability). Nothing is published to the host.
+- **Own code in the image:** `check`, `serve` and `db`, one-word commands for what a small model otherwise gets wrong, and a replacement for Serena's `util/shell.py`, which has no time limit and leaves processes running. The build checks the hash of the file it replaces.

@@ -1,0 +1,9 @@
+[Unit]
+Description=Start again the YLAN MCP workloads that have died
+Requisite=ylan-mcp.service
+After=ylan-mcp.service
+
+[Service]
+Type=oneshot
+# A reload, so the proxies it starts belong to ylan-mcp.service and outlive this one.
+ExecStart=/usr/bin/systemctl reload ylan-mcp.service

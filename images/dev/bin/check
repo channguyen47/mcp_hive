@@ -1,0 +1,92 @@
+#!/opt/serena/bin/python
+"""check [--install] [folder]: build and test every project under a folder (default: all of /project).
+
+Finds .NET solutions, npm packages, Flutter packages and Python projects, and prints one line for
+each that passes and the end of the output of each that fails. Exits 1 if any failed.
+With --install, only installs their packages."""
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+ROOT = Path('/project')
+SKIP = {'node_modules', 'bin', 'obj', 'build', 'dist', '.dart_tool', '.venv', '.git', '__pycache__'}
+LINES = 60
+
+
+def find(top):
+    """(folder, kind, file) of each project: a solution covers the .NET projects under it."""
+    found, solutions = [], []
+    for folder, folders, files in os.walk(top):
+        folders[:] = sorted(f for f in folders if f not in SKIP and not f.startswith('.'))
+        here, names = Path(folder), sorted(files)
+        covered = any(here.is_relative_to(s) for s in solutions)
+        solution = next((n for n in names if n.endswith(('.slnx', '.sln'))), None)
+        project = solution or next((n for n in names if n.endswith('.csproj')), None)
+        if project and not covered:
+            found.append((here, '.NET', project))
+            solutions.append(here)
+        if 'pubspec.yaml' in names:
+            found.append((here, 'Flutter', 'pubspec.yaml'))
+        if 'package.json' in names:
+            found.append((here, 'npm', 'package.json'))
+        if 'pyproject.toml' in names:
+            found.append((here, 'Python', 'pyproject.toml'))
+    return found
+
+
+def steps(folder, kind, file, install_only):
+    if kind == '.NET':
+        return [f'dotnet restore "{file}" -nologo -v quiet'] if install_only else [f'dotnet build "{file}" -nologo -v quiet -clp:NoSummary', f'dotnet test "{file}" --no-build -nologo -v quiet']
+    if kind == 'Flutter':
+        flutter = 'sdk: flutter' in (folder / file).read_text()
+        tool = 'flutter' if flutter else 'dart'
+        # Notes such as deprecations do not fail it; warnings and errors do (dart's own default).
+        analyze = 'flutter analyze --no-fatal-infos' if flutter else 'dart analyze'
+        return [f'{tool} pub get'] if install_only else [f'{tool} pub get', analyze, *([f'{tool} test'] if (folder / 'test').is_dir() else [])]
+    if kind == 'npm':
+        installed, lock = folder / 'node_modules/.package-lock.json', folder / 'package-lock.json'
+        stale = not installed.exists() or (folder / file).stat().st_mtime > installed.stat().st_mtime
+        install = ['npm install --prefer-offline'] if stale or not lock.exists() else []
+        return install if install_only else install + [f'npm run --if-present {script}' for script in ('typecheck', 'lint', 'test', 'build')]
+    install = 'pip install --quiet --editable .'
+    return [install] if install_only else [install, 'ruff check .',
+            *(['python -m pytest -q'] if any(folder.rglob('test_*.py')) else [])]
+
+
+def main():
+    args = sys.argv[1:]
+    install_only = args[:1] == ['--install']
+    args = args[install_only:]
+    top = (Path.cwd() / args[0]).resolve() if args else ROOT
+    if not top.is_dir() or top.name.startswith('-'):
+        sys.exit(__doc__)
+    failed = False
+    if not install_only and (ROOT / 'db/migrations').is_dir() and os.environ.get('DEV_DB_NAME'):
+        done = subprocess.run(['db', 'migrate'], text=True, capture_output=True)
+        if done.returncode:
+            failed = True
+            print(f'FAIL  database: db migrate\n{done.stdout}{done.stderr}')
+    projects = find(top)
+    if not projects and install_only:
+        return
+    if not projects:
+        sys.exit(f'No project found under {top} (.slnx/.sln/.csproj, package.json, pubspec.yaml, pyproject.toml)')
+    for folder, kind, file in projects:
+        name, start = folder.relative_to(ROOT) if folder.is_relative_to(ROOT) else folder, time.monotonic()
+        for command in steps(folder, kind, file, install_only):
+            done = subprocess.run(command, shell=True, cwd=folder, text=True, stdout=subprocess.PIPE,
+                                  stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, errors='replace')
+            if done.returncode:
+                failed = True
+                lines = done.stdout.rstrip().splitlines()
+                print(f'FAIL  {name} ({kind}): {command}', *(['...'] if len(lines) > LINES else []), *lines[-LINES:], '', sep='\n', flush=True)
+                break
+        else:
+            print(f'PASS  {name} ({kind}) in {time.monotonic() - start:.0f} s', flush=True)
+    sys.exit(failed)
+
+
+if __name__ == '__main__':
+    main()

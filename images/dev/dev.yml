@@ -1,0 +1,17 @@
+{
+  "description": "YLAN development context",
+  "single_project": true,
+  "fixed_tools": [
+    "get_symbols_overview",
+    "find_symbol",
+    "find_referencing_symbols",
+    "search_for_pattern",
+    "list_dir",
+    "read_file",
+    "create_text_file",
+    "replace_content",
+    "replace_symbol_body",
+    "execute_shell_command"
+  ],
+  "prompt": ""
+}

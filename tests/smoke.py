@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import time
 
+import httpx2
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
@@ -22,7 +23,9 @@ def manifest(name):
 async def session(name):
     m = manifest(name)
     start = time.monotonic()
-    async with streamable_http_client(f'http://{m["host"]}:{m["port"]}{m["path"]}') as streams:
+    token = subprocess.run([str(ROOT / 'bin/mcpctl'), 'token', name], check=True, text=True, capture_output=True).stdout.strip()
+    http = httpx2.AsyncClient(headers={'Authorization': f'Bearer {token.split("=", 1)[1]}'}, timeout=httpx2.Timeout(30, read=300))
+    async with http, streamable_http_client(f'http://{m["host"]}:{m["port"]}{m["path"]}', http_client=http) as streams:
         async with ClientSession(*streams[:2], read_timeout_seconds=m['call_timeout_s']) as client:
             info = await client.initialize()
             tools = (await client.list_tools()).tools

@@ -25,13 +25,15 @@ def main():
         def validate():
             return subprocess.run(['python3', str(repo / 'bin/mcpctl'), 'validate'], text=True, capture_output=True)
 
-        assert validate().returncode == 0
+        assert validate().returncode == 0, validate().stderr
         for label, mutate in (
             ('literal API key', lambda data: data['environment'].update(API_KEY='abcdef')),
             ('host credential mount', lambda data: data['mounts'][0].update(source='/home/user/.ssh')),
             ('duplicate port', lambda data: data.update(port=9120)),
             ('non-loopback bind', lambda data: data.update(host='0.0.0.0')),
             ('root container', lambda data: data['resources'].update(user='0:0')),
+            ('unofficial database', lambda data: data.update(database={'name': 'X', 'image': {**data['image']}, 'resources': data['resources']})),
+            ('unknown YLAN option', lambda data: data.update(ylan={'descriptions': {'no_such_tool': 'x'}})),
             ('unpinned image', lambda data: data['image'].update(id=None)),
         ):
             data = json.loads(json.dumps(original))

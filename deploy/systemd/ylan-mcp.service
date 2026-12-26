@@ -1,7 +1,7 @@
 # Install a reviewed copy under /etc/systemd/system and replace the example
 # account and path with the dedicated service account/checkout on the host.
 [Unit]
-Description=Apply YLAN MCP workloads
+Description=YLAN MCP workloads
 After=docker.service network-online.target
 Requires=docker.service
 Wants=network-online.target
@@ -13,10 +13,15 @@ User=ylan-mcp
 Group=ylan-mcp
 SupplementaryGroups=docker
 WorkingDirectory=/opt/ylan-mcp
-ExecStart=/opt/ylan-mcp/bin/mcpctl apply
+# One server that cannot start (mcpctl says which) leaves the others up; the timer tries it again.
+ExecStart=-/opt/ylan-mcp/bin/mcpctl apply
+# ylan-mcp-check.timer: whatever has died since is started again, in this unit.
+ExecReload=/opt/ylan-mcp/bin/mcpctl apply
 ExecStop=/opt/ylan-mcp/bin/mcpctl stop
+# The ToolHive proxies run here, about 100 MB each.
+MemoryMax=2G
 TimeoutStartSec=1200
-TimeoutStopSec=120
+TimeoutStopSec=300
 
 [Install]
 WantedBy=multi-user.target

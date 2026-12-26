@@ -227,3 +227,6 @@ __marimo__/
 /workspace/*
 !/workspace/.gitkeep
 /tests/.venv/
+
+# The Flutter sample keeps its source in lib/
+!/samples/shop/mobile/lib/

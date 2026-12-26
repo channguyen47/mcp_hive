@@ -1,0 +1,128 @@
+{
+  "name": "serena_dev",
+  "host": "127.0.0.1",
+  "port": 9124,
+  "path": "/mcp",
+  "transport": "stdio",
+  "proxy_mode": "streamable-http",
+  "image": {
+    "reference": "ylan-mcp/dev:1",
+    "id": "sha256:320667a755c5251ccd6f159a216a88097c1c0f99503e6b0105ed483d8f8b0c38"
+  },
+  "resources": {
+    "memory_mib": 6144,
+    "cpu_millis": 4000,
+    "user": "1000:1000"
+  },
+  "network": "bridge",
+  "permission_profile": "profile.json",
+  "helpers": {
+    "dns": {
+      "image": {
+        "reference": "ylan-mcp/dns:1",
+        "id": "sha256:8b96bc23f7aa7115304970688a5ed8bfe3cb53b4f8e611da9fe9181c103720e8"
+      },
+      "resources": {
+        "memory_mib": 128,
+        "cpu_millis": 250,
+        "user": "65532:65532"
+      }
+    },
+    "egress": {
+      "image": {
+        "reference": "envoyproxy/envoy:distroless-v1.39.1@sha256:eb2c01c13125d1629637cb4e4cce7207009fb7cc2c8027f9742758549d15b6f4",
+        "id": "sha256:eb2c01c13125d1629637cb4e4cce7207009fb7cc2c8027f9742758549d15b6f4"
+      },
+      "resources": {
+        "memory_mib": 256,
+        "cpu_millis": 500,
+        "user": "65532:65532"
+      }
+    }
+  },
+  "database": {
+    "name": "DevDb",
+    "image": {
+      "reference": "mcr.microsoft.com/mssql/server:2022-latest@sha256:aa8b3d8c1fcfbc2613c30c9f47df4cdb83cca7d1af3793809be23d9268dc8aff",
+      "id": "sha256:aa8b3d8c1fcfbc2613c30c9f47df4cdb83cca7d1af3793809be23d9268dc8aff"
+    },
+    "resources": {
+      "memory_mib": 2560,
+      "cpu_millis": 2000,
+      "user": "10001:10001"
+    }
+  },
+  "mounts": [
+    {
+      "source": "workspace/serena_dev/project",
+      "target": "/project",
+      "read_only": false
+    },
+    {
+      "source": "workspace/serena_dev/serena-home",
+      "target": "/serena-home",
+      "read_only": false
+    },
+    {
+      "source": "workspace/serena_dev/cache",
+      "target": "/cache",
+      "read_only": false
+    }
+  ],
+  "copies": [
+    {
+      "source": "samples/shop",
+      "destination": "workspace/serena_dev/project"
+    }
+  ],
+  "environment": {
+    "PROJECT_NAME": "serena_dev",
+    "PROJECT_LANGUAGE": "csharp,typescript,dart,python",
+    "PROJECT_READ_ONLY": "false",
+    "COMMAND_TIMEOUT_S": "240"
+  },
+  "secrets": {},
+  "args": [
+    "/etc/serena/dev.yml",
+    "270"
+  ],
+  "profiles": {
+    "read": {
+      "tools": [
+        "get_symbols_overview",
+        "find_symbol",
+        "find_referencing_symbols",
+        "search_for_pattern",
+        "list_dir",
+        "read_file"
+      ]
+    },
+    "edit": {
+      "effect": "compute",
+      "tools": [
+        "replace_symbol_body",
+        "replace_content",
+        "create_text_file"
+      ]
+    },
+    "build": {
+      "effect": "compute",
+      "tools": [
+        "execute_shell_command"
+      ]
+    }
+  },
+  "call_timeout_s": 300,
+  "ylan": {
+    "hint": "serena_dev_* tools work in one software project in its own container, not in /workspace: its files are only reachable through them, by paths relative to the project root, and nothing leaves it. In serena_dev_execute_shell_command, `check [folder]` builds and tests, `serve start <name> --port <port> -- <command>` runs a server in the background, `db migrate`, `db reset` and `db query \"<sql>\"` use the project's own SQL Server; commit finished steps with git.",
+    "descriptions": {
+      "execute_shell_command": "Run a shell command in the project (or in `cwd`) and return its output and return code. It is stopped after 4 minutes; use `serve start` for anything that keeps running."
+    },
+    "hide_args": {
+      "execute_shell_command": [
+        "max_answer_chars",
+        "capture_stderr"
+      ]
+    }
+  }
+}

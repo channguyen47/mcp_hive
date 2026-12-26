@@ -27,12 +27,12 @@ During the first successful build/edit/test run, sampled peaks were 490.2 MiB RA
 
 ## Residual risks and follow-up
 
-- Loopback is a network boundary, not an identity boundary. Local users/processes with host access can call the anonymous endpoints. Add proxy authentication compatible with YLAN's static headers after a suitable approach is reviewed.
+- Loopback is a network boundary, not an identity boundary, so each endpoint also requires its own token (added 2026-12-26). A token lasts 365 days, and mcpctl makes a new one in its last 30 days, which must then be copied to YLAN. Until it expires, whoever can read the state directory or YLAN's environment can use it.
 - The build variant can execute arbitrary code in its own container, change its disposable workspace and reach approved package registries. Allowed services can still be used as data-transfer destinations. Roslyn analysis can execute project code during design-time builds, even in the logical read variant. Use only dedicated reviewed copies.
 - Docker access is privileged on the host. The patch must be reviewed and rebased when ToolHive changes. The selected Envoy backend uses a recently added dynamic forward proxy resolved-address restriction feature. Review its security/release notes and repeat network tests when upgrading. The policy applies individual limits before startup and daemon-created Docker network isolation must be supported on the actual runtime.
 - The host ToolHive proxy processes are local and not Docker containers. Record their host resource usage as part of production capacity budgeting. Resource limits are per application/helper container, and the production GPU/PostgreSQL host has not been measured.
 - The systemd unit is provided for boot reapplication. A host reboot and production LAN/port test remain pending on the actual deployment environment. No production ERP source or YLAN repository was accessed.
-- Dart SDK is pre-downloaded in the .NET image, but Dart/Flutter functionality awaits a separate image and sample. Consider optional vMCP for other clients using a distinct reviewed endpoint. YLAN continues to use the four independent endpoints and requires catalogue re-review after upgrades.
+- Dart/Flutter is covered by the development server (see the end of this report). Consider optional vMCP for other clients using a distinct reviewed endpoint. YLAN continues to use the four independent endpoints and requires catalogue re-review after upgrades.
 
 ## Test output
 
@@ -141,3 +141,22 @@ serena_python: verified
 
 The final patch applies cleanly to a fresh pinned-source checkout (`patch --dry-run`); the equivalent install/build commands were exercised directly. `bash -n`, `python3 -m py_compile`, `bin/mcpctl validate`, `tests/validate_manifests.py`, and `git diff --check` succeeded. The exact image digests and generated snippets are present in the working tree for review. The working tree contains the README, docs, installer/controller and image build scripts, ToolHive patch, Dockerfiles and lockfiles, four manifests and profiles, two sample projects, three validation scripts and their SDK lockfile, four YLAN snippets, generated port table, and the systemd service template. The private Linux runtime state and writable `workspace/` copies are excluded from Git. No commits or pushes were made. The initial repository commit remains `79f40c5`.
 
+## Development server and tokens, 2026-12-26
+
+On the same WSL2 host, after a reboot, with `tests/dev.py`, `tests/smoke.py`, `tests/security.py` and `tests/validate_manifests.py`: all passed.
+
+| `serena_dev`, through MCP | Result |
+| --- | --- |
+| `check` of the whole sample (C#, React/TypeScript, Flutter, Python), packages cached | passed, 13.5 s |
+| Symbols and references in all four languages | found; first reference query 2 to 5 s |
+| Break a function, see its test fail, repair it | passed |
+| API on SQL Server, browser test of the website, Python report, Flutter web build | passed, 25 to 29 s |
+| Command past its time limit | killed with everything it started |
+| Database | reachable inside the container only |
+| Wrong token; tool the role does not hold (YLAN's hub, branch `ylan-mcp`) | refused |
+| Project holding only a specification (image run on its own, no network) | code created in each language was found, with its references; first call 61 s |
+| Container killed during use | `mcpctl apply` brought it back in 22 s with the project intact |
+
+Startup took 17 to 30 s. Memory after the tests was about 0.9 to 1.0 GiB for the workload and 0.65 GiB for SQL Server. The tool schemas are about 3,000 tokens (characters / 4). Peak memory under an agent's load has not been measured.
+
+After the reboot the containers came back and the ToolHive proxies did not; `mcpctl apply` restored them. One `apply serena_dotnet` did not finish within 100 s while a 10 GB image was being unpacked. Five later recoveries of that server succeeded, so disk load is the likely cause, but it is not proven. The systemd units have not been installed.

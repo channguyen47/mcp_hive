@@ -1,5 +1,6 @@
 reference:
   url: http://127.0.0.1:9120/mcp
+  headers: {Authorization: "Bearer ${MCP_REFERENCE_TOKEN}"}
   profiles:
     read:
       tools: ["get_current_time", "convert_time"]

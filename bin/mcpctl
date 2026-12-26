@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Apply reviewed YLAN MCP manifests using the policy-enforcing ToolHive build."""
 import argparse
+import base64
 import fcntl
 import hashlib
 import json
@@ -13,6 +14,8 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.request
 
 ROOT = Path(__file__).resolve().parent.parent
 LOCAL = ROOT / '.local'
@@ -20,6 +23,17 @@ OWNER = 'sha256:' + hashlib.sha256(os.fsencode(ROOT)).hexdigest()
 # ToolHive atomically publishes state via hardlinks. WSL DrvFS cannot support
 # this reliably, so keep private runtime state on the Linux filesystem.
 STATE = Path(os.environ.get('YLAN_MCP_STATE_DIR', Path.home() / '.local/state/ylan-mcp' / OWNER[7:23])).resolve()
+# Project copies live beside that state: package installs and builds are slow and
+# lose symlinks and permissions on a mounted Windows drive.
+WORKSPACE = Path(os.environ.get('YLAN_MCP_WORKSPACE_DIR', STATE / 'workspace')).resolve()
+# Never copied into a workspace: version control and what a build recreates.
+NOT_COPIED = {'.git', 'node_modules', '.venv', '.dart_tool', '__pycache__'}
+# ToolHive checks signed tokens against public keys it reads from a URL. This pinned
+# Envoy serves only that one public file, on loopback.
+KEYS_NAME, KEYS_PORT = 'ylan-mcp-keys', 9119
+KEYS_URL = f'http://127.0.0.1:{KEYS_PORT}'
+KEYS_IMAGE = 'envoyproxy/envoy:distroless-v1.39.1@sha256:eb2c01c13125d1629637cb4e4cce7207009fb7cc2c8027f9742758549d15b6f4'
+TOKEN_DAYS, RENEW_DAYS = 365, 30
 NAME = re.compile(r'[a-z][a-z0-9_]{0,23}\Z')
 DIGEST = re.compile(r'sha256:[0-9a-f]{64}\Z')
 IDENT = re.compile(r'[A-Za-z_][A-Za-z0-9_]*\Z')
@@ -43,12 +57,12 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def run(argv, *, capture=False, check=True, policy=None):
-    env = ENV.copy()
+def run(argv, *, capture=False, check=True, policy=None, env=None, stdin=None):
+    env = {**ENV, **(env or {})}
     if policy is not None:
         env['YLAN_CONTAINER_POLICY'] = json.dumps(policy, separators=(',', ':'))
     result = subprocess.run(argv, env=env, cwd=ROOT, text=True, check=False,
-                            capture_output=capture)
+                            capture_output=capture, input=stdin)
     if check and result.returncode:
         if capture and result.stderr:
             print(result.stderr.strip(), file=sys.stderr)
@@ -65,12 +79,18 @@ def sha(data):
     return 'sha256:' + hashlib.sha256(data).hexdigest()
 
 
+def resolve(value):
+    """A manifest path: workspace/... is in WORKSPACE, anything else in this repository."""
+    rel = Path(value)
+    return WORKSPACE.joinpath(*rel.parts[1:]) if rel.parts[:1] == ('workspace',) else ROOT / rel
+
+
 def safe_path(value, allowed, *, exists=False):
     require(isinstance(value, str) and ':' not in value and '\x00' not in value,
             'invalid host path')
     rel = Path(value)
     require(not rel.is_absolute() and '..' not in rel.parts, f'unsafe path {value}')
-    path = ROOT / rel
+    path = resolve(value)
     require(any(path.is_relative_to(base) and path != base for base in allowed),
             f'path outside permitted directories: {value}')
     # Reject symlink traversal at every existing path component.
@@ -80,17 +100,20 @@ def safe_path(value, allowed, *, exists=False):
     return path
 
 
-def check_tree(path):
+def check_tree(path, skip=frozenset()):
+    """Refuse credentials and links in a source tree, before it is copied or mounted."""
     for item in path.rglob('*'):
+        if skip.intersection(item.relative_to(path).parts):
+            continue
         name = item.name.lower()
         require(not item.is_symlink() and (item.is_dir() or item.is_file()),
-                f'unsafe mount entry {item.relative_to(ROOT)}')
+                f'unsafe mount entry {item.relative_to(path)}')
         require(name not in {'.git', '.ssh', '.aws', '.docker', '.netrc', '.npmrc', '.pypirc',
                              'credentials', 'id_rsa', 'id_ed25519', 'docker.sock'}
                 and not name.startswith('.env') and not name.endswith(('.key', '.pem', '.pfx', '.p12')),
-                f'credential-like mount entry {item.relative_to(ROOT)}')
+                f'credential-like mount entry {item.relative_to(path)}')
         if item.is_file():
-            require(item.stat().st_nlink == 1, f'hard-linked mount entry {item.relative_to(ROOT)}')
+            require(item.stat().st_nlink == 1, f'hard-linked mount entry {item.relative_to(path)}')
 
 
 def image_spec(spec, where, allow_unlocked):
@@ -121,10 +144,11 @@ def load_manifests(*, allow_unlocked=False):
     required = {'name', 'host', 'port', 'path', 'transport', 'proxy_mode', 'image', 'resources',
                 'network', 'permission_profile', 'helpers', 'mounts', 'copies', 'environment',
                 'secrets', 'args', 'profiles', 'call_timeout_s'}
+    optional = {'database', 'ylan'}
     for path in sorted((ROOT / 'servers').glob('*/server.yaml')):
         require(path.resolve() == path, f'symlink manifest {path}')
         m = read_json(path)
-        require(set(m) == required, f'{path}: unknown or missing manifest fields')
+        require(required <= set(m) <= required | optional, f'{path}: unknown or missing manifest fields')
         name = m['name']
         require(isinstance(name, str) and NAME.fullmatch(name) and path.parent.name == name,
                 f'{path}: invalid server name')
@@ -164,7 +188,7 @@ def load_manifests(*, allow_unlocked=False):
                 f'{name}: expected restricted DNS image')
         require(not hosts or '@sha256:' in helpers['egress']['image']['reference'],
                 f'{name}: Envoy must have a registry digest')
-        work = ROOT / 'workspace' / name
+        work = WORKSPACE / name
         for copy in m['copies']:
             require(set(copy) == {'source', 'destination'}, f'{name}: invalid copy entry')
             safe_path(copy['source'], [ROOT / 'samples'], exists=True)
@@ -180,6 +204,13 @@ def load_manifests(*, allow_unlocked=False):
                     {'root', 'home', 'proc', 'sys', 'dev', 'etc', 'run', 'var', 'usr', 'bin', 'lib', 'tmp'}
                     and target not in destinations, f'{name}: unsafe mount target')
             destinations.add(target)
+        if 'database' in m:
+            db = m['database']
+            require(set(db) == {'name', 'image', 'resources'} and IDENT.fullmatch(db['name']), f'{name}: invalid database')
+            image_spec(db['image'], f'{name}-db', allow_unlocked)
+            resource_spec(db['resources'])
+            require(re.fullmatch(r'mcr\.microsoft\.com/mssql/server:[\w.-]+@sha256:[0-9a-f]{64}', db['image']['reference']),
+                    f'{name}: the database must be the official SQL Server image with a registry digest')
         require(isinstance(m['environment'], dict) and isinstance(m['secrets'], dict), f'{name}: invalid env')
         for key, value in m['environment'].items():
             require(IDENT.fullmatch(key) and not SENSITIVE.search(key) and not key.startswith(('AWS_', 'SSH_', 'DOCKER_', 'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY')) and
@@ -201,6 +232,10 @@ def load_manifests(*, allow_unlocked=False):
         tools = tool_list(m)
         require(len(set(tools)) == len(tools) and type(m['call_timeout_s']) is int and m['call_timeout_s'] > 0,
                 f'{name}: duplicate tools or invalid timeout')
+        extra = m.get('ylan', {})
+        require(set(extra) <= {'hint', 'descriptions', 'hide_args'} and
+                {*extra.get('descriptions', {}), *extra.get('hide_args', {})} <= set(tools),
+                f'{name}: ylan takes hint, descriptions and hide_args, for listed tools')
         m['_file'] = path
         m['_profile'] = profile_path
         m['_revision'] = sha(path.read_bytes() + profile_path.read_bytes() + Path(__file__).read_bytes() + (ROOT / 'patches/toolhive-v0.81.0.patch').read_bytes())
@@ -230,20 +265,209 @@ def policy_for(m):
 
 def prepare(m):
     for copy in m['copies']:
-        src, dest = ROOT / copy['source'], ROOT / copy['destination']
-        check_tree(src)
+        src, dest = resolve(copy['source']), resolve(copy['destination'])
         if not dest.exists():
+            check_tree(src, NOT_COPIED)
             dest.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(dir=dest.parent) as temp:
                 target = Path(temp) / 'project'
-                shutil.copytree(src, target)
+                shutil.copytree(src, target, ignore=shutil.ignore_patterns(*NOT_COPIED))
+                # A Windows drive shows every file as executable: keep that for scripts only.
+                for path in target.rglob('*'):
+                    if path.is_file():
+                        with path.open('rb') as file:
+                            path.chmod(0o755 if file.read(2) == b'#!' else 0o644)
                 target.rename(dest)
     for mount in m['mounts']:
-        src = ROOT / mount['source']
+        src = resolve(mount['source'])
         if not mount['read_only']:
             src.mkdir(parents=True, exist_ok=True)
         require(src.is_dir() and src.resolve() == src, f'missing or unsafe mount {src}')
-        check_tree(src)
+        # A writable workspace belongs to the agent: its virtual environments, links and
+        # .git are its own, and never leave the container's mount.
+        if mount['read_only']:
+            check_tree(src)
+
+
+# --- tokens -------------------------------------------------------------------------------------
+
+
+def b64(data):
+    return base64.urlsafe_b64encode(data).rstrip(b'=').decode()
+
+
+def signing_key():
+    """The private key (made once, readable by this account only) and its public JWK."""
+    path = STATE / 'auth/key.pem'
+    if not path.exists():
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        pem = run(['openssl', 'genpkey', '-algorithm', 'RSA', '-pkeyopt', 'rsa_keygen_bits:2048'], capture=True).stdout
+        with open(path, 'x', opener=lambda p, flags: os.open(p, flags, 0o600)) as out:
+            out.write(pem)
+    modulus = run(['openssl', 'rsa', '-in', str(path), '-noout', '-modulus'], capture=True).stdout
+    n = b64(bytes.fromhex(modulus.strip().split('=', 1)[1]))
+    return path, {'kty': 'RSA', 'use': 'sig', 'alg': 'RS256', 'kid': sha(n.encode())[7:23], 'n': n, 'e': 'AQAB'}
+
+
+def token(name):
+    """The server's token for YLAN: valid for this server only. Renewed when it is near its end."""
+    key, jwk = signing_key()
+    path = STATE / 'auth' / f'{name}.jwt'
+    now = int(time.time())
+    if path.exists():
+        saved = path.read_text().strip()
+        header, claims = (json.loads(base64.urlsafe_b64decode(part + '=' * (-len(part) % 4))) for part in saved.split('.')[:2])
+        if header['kid'] == jwk['kid'] and claims['exp'] - now > RENEW_DAYS * 86400:
+            return saved
+        print(f'{name}: new token; update {token_variable(name)} in YLAN', file=sys.stderr)
+    claims = {'iss': KEYS_URL, 'aud': name, 'sub': 'ylan', 'iat': now, 'exp': now + TOKEN_DAYS * 86400}
+    body = '.'.join(b64(json.dumps(part, separators=(',', ':')).encode())
+                    for part in ({'alg': 'RS256', 'typ': 'JWT', 'kid': jwk['kid']}, claims))
+    signature = subprocess.run(['openssl', 'dgst', '-sha256', '-sign', str(key)], input=body.encode(),
+                               capture_output=True, check=True).stdout
+    value = f'{body}.{b64(signature)}'
+    with open(path, 'w', opener=lambda p, flags: os.open(p, flags, 0o600)) as out:
+        out.write(value + '\n')
+    return value
+
+
+def token_variable(name):
+    return f'MCP_{name.upper()}_TOKEN'
+
+
+def hardened(name, image, resources, revision, *extra):
+    """docker run arguments for the containers ToolHive does not create, with the same limits."""
+    memory = str(resources['memory_mib'] * 1024**2)
+    return ['docker', 'run', '--detach', '--name', name, '--user', resources['user'], '--memory', memory,
+            '--memory-swap', memory, '--cpus', str(resources['cpu_millis'] / 1000), '--cap-drop', 'ALL',
+            '--security-opt', 'no-new-privileges:true', '--label', f'ylan-mcp.owner={OWNER}',
+            '--label', f'ylan-mcp.revision={revision}', *extra, image['id']]
+
+
+def ensure_keys():
+    """Serve the public key to the ToolHive proxies."""
+    _, jwk = signing_key()
+    config = json.dumps({'static_resources': {'listeners': [{
+        'address': {'socket_address': {'address': '0.0.0.0', 'port_value': KEYS_PORT}},
+        'filter_chains': [{'filters': [{'name': 'envoy.filters.network.http_connection_manager', 'typed_config': {
+            '@type': 'type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager',
+            'stat_prefix': 'keys',
+            'http_filters': [{'name': 'envoy.filters.http.router', 'typed_config': {
+                '@type': 'type.googleapis.com/envoy.extensions.filters.http.router.v3.Router'}}],
+            'route_config': {'virtual_hosts': [{'name': 'keys', 'domains': ['*'], 'routes': [{
+                'match': {'path': '/jwks.json'},
+                'direct_response': {'status': 200, 'body': {'inline_string': json.dumps({'keys': [jwk]})}},
+                'response_headers_to_add': [{'header': {'key': 'content-type', 'value': 'application/json'},
+                                             'append_action': 'OVERWRITE_IF_EXISTS_OR_ADD'}]}]}]}}}]}]}]}})
+    image, resources = {'id': KEYS_IMAGE}, {'memory_mib': 128, 'cpu_millis': 250, 'user': '65532:65532'}
+    revision = sha((config + KEYS_IMAGE).encode())
+    container = inspect_container(KEYS_NAME)
+    if container:
+        labels = container['Config']['Labels']
+        require(labels.get('ylan-mcp.owner') == OWNER, f'{KEYS_NAME}: refusing to touch an unrelated Docker container')
+        if labels.get('ylan-mcp.revision') != revision or not container['State']['Running']:
+            run(['docker', 'rm', '-f', KEYS_NAME], capture=True)
+            container = None
+    if not container:
+        run(hardened(KEYS_NAME, image, resources, revision, '--restart', 'unless-stopped',
+                     '--publish', f'127.0.0.1:{KEYS_PORT}:{KEYS_PORT}') + ['--config-yaml', config], capture=True)
+    for _ in range(20):
+        try:
+            with urllib.request.urlopen(f'{KEYS_URL}/jwks.json', timeout=2) as answer:
+                require(json.load(answer)['keys'][0]['kid'] == jwk['kid'], f'{KEYS_NAME}: serves another key')
+                return jwk['kid']
+        except OSError:
+            time.sleep(0.5)
+    raise ValueError(f'{KEYS_NAME}: does not answer on {KEYS_URL}')
+
+
+def initialize(m, bearer):
+    """MCP initialize through the proxy, as YLAN does it: the HTTP status, and the session closed."""
+    url = f'http://{m["host"]}:{m["port"]}{m["path"]}'
+    headers = {'Content-Type': 'application/json', 'Accept': 'application/json, text/event-stream',
+               **({'Authorization': f'Bearer {bearer}'} if bearer else {})}
+    body = {'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {
+        'protocolVersion': '2025-11-25', 'capabilities': {}, 'clientInfo': {'name': 'mcpctl', 'version': '1'}}}
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, json.dumps(body).encode(), headers), timeout=8) as answer:
+            require('serverInfo' in answer.read(65536).decode(), f'{m["name"]}: no MCP server answered initialize')
+            session = answer.headers.get('Mcp-Session-Id')
+            status = answer.status
+        if session:
+            closing = urllib.request.Request(url, headers={**headers, 'Mcp-Session-Id': session}, method='DELETE')
+            urllib.request.urlopen(closing, timeout=8).close()
+        return status
+    except urllib.error.HTTPError as exc:
+        return exc.code
+
+
+# --- the development database -------------------------------------------------------------------
+
+
+def database_password():
+    """For the disposable development databases only; made once. SQL Server wants mixed characters."""
+    path = STATE / 'auth/database'
+    if not path.exists():
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with open(path, 'x', opener=lambda p, flags: os.open(p, flags, 0o600)) as out:
+            out.write('Dev1' + os.urandom(16).hex())
+    return path.read_text()
+
+
+def database_environment(m):
+    if 'database' not in m:
+        return {}
+    password, name = database_password(), m['database']['name']
+    return {'SQLCMDSERVER': '127.0.0.1', 'SQLCMDUSER': 'sa', 'SQLCMDPASSWORD': password, 'DEV_DB_NAME': name,
+            'DEV_DB_CONNECTION': f'Server=127.0.0.1,1433;Database={name};User Id=sa;Password={password};TrustServerCertificate=True'}
+
+
+def verify_database(m):
+    name, spec, main = m['name'] + '-db', m['database'], inspect_container(m['name'])
+    container = inspect_container(name)
+    require(container and main and container['State']['Running'], f'{name}: not running')
+    host = container['HostConfig']
+    require(container['Config']['Labels'].get('ylan-mcp.owner') == OWNER and
+            container['Config']['Labels'].get('ylan-mcp.revision') == m['_revision'] and
+            container['Image'] == spec['image']['id'] and container['Config']['User'] == spec['resources']['user'] and
+            host['Memory'] == host['MemorySwap'] == spec['resources']['memory_mib'] * 1024**2 and
+            host['CapDrop'] == ['ALL'] and not host['Privileged'] and not host['PortBindings'],
+            f'{name}: differs from its manifest')
+    # It lives in the server's own network namespace, which a restarted server replaces.
+    require(host['NetworkMode'] == f'container:{main["Id"]}' and
+            container['State']['StartedAt'] > main['State']['StartedAt'], f'{name}: joined to an earlier container')
+    answer = run(['docker', 'exec', '--env', 'SQLCMDPASSWORD', name, '/opt/mssql-tools18/bin/sqlcmd', '-C', '-b', '-l', '3',
+                  '-S', '127.0.0.1', '-U', 'sa', '-Q', 'select 1'], capture=True, check=False,
+                 env={'SQLCMDPASSWORD': database_password()})
+    require(answer.returncode == 0, f'{name}: SQL Server does not answer yet')
+
+
+def ensure_database(m):
+    """SQL Server beside the workload, reachable only from inside it at 127.0.0.1:1433. ToolHive
+    does not join containers to its own, so Docker creates this one."""
+    if 'database' not in m:
+        return
+    name, spec = m['name'] + '-db', m['database']
+    try:
+        return verify_database(m)
+    except ValueError:
+        pass
+    require(image_id(spec['image']['reference']) == spec['image']['id'], f'{name}: image ID differs from reviewed manifest')
+    if inspect_container(name):
+        run(['docker', 'rm', '-f', name], capture=True)
+    # sqlservr carries a file capability for low ports, so the kernel refuses to run it without it.
+    run(hardened(name, spec['image'], spec['resources'], m['_revision'], '--network', f'container:{m["name"]}',
+                 '--cap-add', 'NET_BIND_SERVICE', '--env', 'ACCEPT_EULA=Y', '--env', 'MSSQL_PID=Developer',
+                 '--env', f'MSSQL_MEMORY_LIMIT_MB={spec["resources"]["memory_mib"] * 3 // 5}', '--env', 'MSSQL_SA_PASSWORD'),
+        capture=True, env={'MSSQL_SA_PASSWORD': database_password()})
+    deadline = time.monotonic() + 60
+    while True:
+        try:
+            return verify_database(m)
+        except ValueError:
+            if time.monotonic() > deadline:
+                raise
+            time.sleep(1)
 
 
 def workload_list():
@@ -262,7 +486,7 @@ def inspect_container(name):
 def check_ownership(m, policy):
     # Include both helper suffixes even for disconnected workloads, to detect stale
     # or conflicting names left over from previous manifest revisions.
-    for name in {*policy, m['name'], m['name'] + '-dns', m['name'] + '-egress', m['name'] + '-ingress'}:
+    for name in {*policy, m['name'], m['name'] + '-dns', m['name'] + '-egress', m['name'] + '-ingress', m['name'] + '-db'}:
         container = inspect_container(name)
         if container:
             require(container['Config']['Labels'].get('ylan-mcp.owner') == OWNER,
@@ -282,7 +506,7 @@ def verify(m, policy):
                 not host['Privileged'] and host['CapDrop'] == ['ALL'] and
                 any(opt in ('no-new-privileges', 'no-new-privileges:true') for opt in host['SecurityOpt']) and
                 not host['PortBindings'], f'{name}: effective container policy differs from manifest')
-        expected = {(str(ROOT / v['source']), v['target'], not v['read_only']) for v in m['mounts']} if name == m['name'] else set()
+        expected = {(str(resolve(v['source'])), v['target'], not v['read_only']) for v in m['mounts']} if name == m['name'] else set()
         actual = {(v['Source'], v['Destination'], v['RW']) for v in container['Mounts']}
         require(actual == expected, f'{name}: unexpected bind or volume mounts: {actual - expected}')
         if name == m['name']:
@@ -298,9 +522,9 @@ def verify(m, policy):
     require(addresses == {f'127.0.0.1:{m["port"]}'}, f'{m["name"]}: wrong endpoint listeners {addresses}')
     with socket.create_connection((m['host'], m['port']), timeout=3):
         pass
-    ready = run([THV, 'mcp', 'check', '--server', f'http://{m["host"]}:{m["port"]}{m["path"]}',
-                 '--transport', 'streamable-http', '--timeout', '8s'], capture=True, check=False)
-    require(ready.returncode == 0, f'{m["name"]}: MCP initialize failed: {ready.stderr.strip()}')
+    require(initialize(m, None) == 401, f'{m["name"]}: the endpoint answers without a token')
+    status = initialize(m, token(m['name']))
+    require(status == 200, f'{m["name"]}: MCP initialize failed: HTTP {status}')
 
 
 def stop(m, *, remove=False):
@@ -312,13 +536,42 @@ def stop(m, *, remove=False):
             run([THV, 'rm', name])
     # Recover only owned orphan containers, including auxiliary containers
     # whose ToolHive operation was interrupted.
-    for candidate in (name, name+'-dns', name+'-egress', name+'-ingress'):
+    for candidate in (name+'-db', name, name+'-dns', name+'-egress', name+'-ingress'):
         container = inspect_container(candidate)
         if container:
             if remove:
-                run(['docker', 'rm', '-f', candidate])
+                run(['docker', 'rm', '-f', candidate], capture=True)
             elif container['State']['Running']:
-                run(['docker', 'stop', candidate])
+                run(['docker', 'stop', candidate], capture=True)
+
+
+def keep_logs(name):
+    path = STATE / 'failed' / f'{name}-{time.strftime("%Y%m%d-%H%M%S")}.log'
+    path.parent.mkdir(exist_ok=True)
+    parts = [run(argv, capture=True, check=False) for argv in (
+        ['docker', 'logs', '--tail', '300', name], ['docker', 'logs', '--tail', '100', name + '-db'],
+        [THV, 'logs', name, '--proxy'])]
+    path.write_text('\n'.join(part.stdout + part.stderr for part in parts))
+    print(f'{name}: failed; its output is in {path}', file=sys.stderr)
+
+
+def reset(m):
+    """A fresh copy of the project. The old one is kept under archive/."""
+    stop(m, remove=True)
+    archive = WORKSPACE / m['name'] / 'archive' / time.strftime('%Y%m%d-%H%M%S')
+    for copy in m['copies']:
+        dest = resolve(copy['destination'])
+        if dest.exists():
+            archive.mkdir(parents=True, exist_ok=True)
+            dest.rename(archive / dest.name)
+            print(f'{m["name"]}: earlier work kept in {archive / dest.name}')
+    apply(m)
+
+
+def orphans(manifests):
+    """This checkout's containers that no manifest describes any more."""
+    listed = run(['docker', 'ps', '--all', '--filter', f'label=ylan-mcp.owner={OWNER}', '--format', '{{.Names}}'], capture=True).stdout.split()
+    return sorted({re.sub(r'-(dns|egress|ingress|db)$', '', n) for n in listed} - set(manifests) - {KEYS_NAME})
 
 
 def apply(m):
@@ -330,6 +583,7 @@ def apply(m):
     if existing and existing['status'] == 'running':
         try:
             verify(m, policy)
+            ensure_database(m)
             print(f'{name}: already applied', flush=True)
             return
         except (ValueError, OSError):
@@ -344,12 +598,13 @@ def apply(m):
             '--proxy-port', str(m['port']), '--transport', m['transport'], '--proxy-mode', m['proxy_mode'],
             '--network', m['network'], '--isolate-network=true', '--permission-profile',
             'none' if m['network'] == 'none' else str(m['_profile']), '--ignore-globally=false',
-            '--otel-metrics-enabled=false', '--otel-tracing-enabled=false', '--otel-metrics-on-transport-port=false']
+            '--oidc-issuer', KEYS_URL, '--oidc-jwks-url', f'{KEYS_URL}/jwks.json', '--oidc-audience', name,
+            '--oidc-insecure-allow-http', '--jwks-allow-private-ip', '--otel-metrics-enabled=false', '--otel-tracing-enabled=false', '--otel-metrics-on-transport-port=false']
     for tool in tool_list(m):
         args += ['--tools', tool]
     for mount in m['mounts']:
-        args += ['--volume', f'{ROOT / mount["source"]}:{mount["target"]}' + (':ro' if mount['read_only'] else '')]
-    for key, value in m['environment'].items():
+        args += ['--volume', f'{resolve(mount["source"])}:{mount["target"]}' + (':ro' if mount['read_only'] else '')]
+    for key, value in {**m['environment'], **database_environment(m)}.items():
         args += ['--env', f'{key}={value}']
     for key, value in m['secrets'].items():
         args += ['--secret', f'{value},target={key}']
@@ -360,14 +615,18 @@ def apply(m):
         while time.monotonic() < deadline:
             try:
                 verify(m, policy)
+                ensure_database(m)
                 print(f'{name}: applied in {time.monotonic()-start:.2f}s', flush=True)
                 return
             except (ValueError, OSError) as exc:
                 last = exc
+                container = inspect_container(name)
+                require(not container or container['RestartCount'] < 3, f'{name}: the container keeps exiting')
                 time.sleep(1)
         raise ValueError(f'{name}: readiness failed: {last}')
     except BaseException:
-        # Clean up only this manifest's workload when deployment fails.
+        # Clean up only this manifest's workload when deployment fails, but keep its output.
+        keep_logs(name)
         try:
             stop(m, remove=True)
         except Exception as exc:
@@ -377,13 +636,15 @@ def apply(m):
 
 def snippet(m):
     # JSON flow sequences are valid YAML and safely escape arbitrary tool names.
-    lines = [f'{m["name"]}:', f'  url: http://{m["host"]}:{m["port"]}{m["path"]}', '  profiles:']
+    lines = [f'{m["name"]}:', f'  url: http://{m["host"]}:{m["port"]}{m["path"]}',
+             f'  headers: {{Authorization: "Bearer ${{{token_variable(m["name"])}}}"}}', '  profiles:']
     for name, profile in m['profiles'].items():
         lines.append(f'    {name}:')
         if 'effect' in profile:
             lines.append(f'      effect: {profile["effect"]}')
         lines.append(f'      tools: {json.dumps(profile["tools"])}')
     lines.append(f'  call_timeout_s: {m["call_timeout_s"]}')
+    lines += [f'  {key}: {json.dumps(value, ensure_ascii=False)}' for key, value in m.get('ylan', {}).items()]
     return '\n'.join(lines) + '\n'
 
 
@@ -392,7 +653,10 @@ def generate(manifests):
              '| Server | URL | Memory / CPU |', '| --- | --- | --- |']
     for m in sorted(manifests.values(), key=lambda item: item['port']):
         (ROOT / 'ylan' / f'{m["name"]}.yaml').write_text(snippet(m))
-        r = m['resources']
+        r = dict(m['resources'])
+        for part in [*m['helpers'].values(), *([m['database']] if 'database' in m else [])]:
+            r['memory_mib'] += part['resources']['memory_mib']
+            r['cpu_millis'] += part['resources']['cpu_millis']
         lines.append(f'| `{m["name"]}` | `http://127.0.0.1:{m["port"]}/mcp` | {r["memory_mib"]} MiB / {r["cpu_millis"]/1000:g} cores |')
     (ROOT / 'ports.md').write_text('\n'.join(lines) + '\n')
 
@@ -401,7 +665,8 @@ def lock_images(selected):
     updates = []
     for m in selected:
         raw = read_json(m['_file'])
-        for spec in [raw['image'], *(h['image'] for h in raw['helpers'].values())]:
+        for spec in [raw['image'], *(h['image'] for h in raw['helpers'].values()),
+                     *([raw['database']['image']] if 'database' in raw else [])]:
             spec['id'] = image_id(spec['reference'])
             image_spec(spec, m['name'], False)
         updates.append((m, raw))
@@ -414,11 +679,16 @@ def lock_images(selected):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command', choices=['apply', 'stop', 'status', 'logs', 'snippet', 'verify', 'validate', 'generate', 'lock-images'])
+    parser.add_argument('command', choices=['apply', 'stop', 'status', 'logs', 'snippet', 'verify', 'validate', 'generate', 'lock-images',
+                                            'token', 'reset', 'diff', 'remove'])
     parser.add_argument('server', nargs='?')
     args = parser.parse_args()
     manifests = load_manifests(allow_unlocked=args.command != 'validate')
-    require(args.server is None or args.server in manifests, 'unknown server')
+    known = args.server in manifests or args.command == 'remove' and NAME.fullmatch(args.server or '')
+    require(args.server is None or known, 'unknown server')
+    require(args.server or args.command not in ('logs', 'token', 'reset', 'diff', 'remove'), f'{args.command} requires a server name')
+    if args.command == 'remove':
+        manifests.setdefault(args.server, {'name': args.server})
     selected = [manifests[args.server]] if args.server else list(manifests.values())
     if args.command == 'validate':
         print(f'{len(manifests)} manifests valid')
@@ -429,6 +699,11 @@ def main():
         return
     if args.command == 'generate':
         generate(manifests)
+        return
+    if args.command == 'diff':
+        # Run in the container: the project's git configuration is the agent's, and could run commands.
+        run(['docker', 'exec', args.server, 'sh', '-c', 'cd /project && export GIT_INDEX_FILE=/tmp/diff-index GIT_PAGER=cat && '
+             'git read-tree HEAD && git add --all && git diff --cached --stat baseline && git diff --cached baseline'])
         return
     LOCAL.mkdir(exist_ok=True)
     STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -449,20 +724,41 @@ def main():
             workloads = workload_list()
             print(json.dumps([workloads.get(m['name'], {'name': m['name'], 'status': 'absent'}) for m in selected], indent=2))
         elif args.command == 'logs':
-            require(args.server, 'logs requires a server name')
             run([THV, 'logs', args.server], check=False)
             run([THV, 'logs', args.server, '--proxy'], check=False)
-        else:
+        elif args.command == 'token':
+            print(f'{token_variable(args.server)}={token(args.server)}')
+        elif args.command in ('stop', 'remove'):
             for m in selected:
-                if args.command == 'apply':
-                    apply(m)
-                elif args.command == 'stop':
-                    stop(m)
-                elif args.command == 'verify':
-                    verify(m, policy_for(m))
-                    print(f'{m["name"]}: verified')
+                stop(m, remove=args.command == 'remove')
+        else:
+            key = ensure_keys()
+            failed = []
+            for m in selected:
+                # A new signing key replaces the workloads that trust the old one.
+                m['_revision'] = sha(f'{m["_revision"]} {key}'.encode())
+                try:
+                    if args.command == 'verify':
+                        verify(m, policy_for(m))
+                        if 'database' in m:
+                            verify_database(m)
+                        print(f'{m["name"]}: verified')
+                    else:
+                        action = reset if args.command == 'reset' else apply
+                        try:
+                            action(m)
+                        except (ValueError, OSError, subprocess.CalledProcessError) as exc:
+                            # ToolHive now and then times out on its own state lock: once more.
+                            print(f'{m["name"]}: {exc}; trying once more', file=sys.stderr)
+                            apply(m)
+                except (ValueError, OSError, subprocess.CalledProcessError) as exc:
+                    print(f'{m["name"]}: {exc}', file=sys.stderr)
+                    failed.append(m['name'])
+            for name in orphans(manifests):
+                print(f'{name}: running without a manifest; `mcpctl remove {name}` removes it', file=sys.stderr)
             if args.command == 'apply':
                 generate(manifests)
+            require(not failed, f'failed: {", ".join(failed)}')
 
 
 if __name__ == '__main__':

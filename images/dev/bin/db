@@ -1,0 +1,74 @@
+#!/opt/serena/bin/python
+"""The project's own SQL Server, at 127.0.0.1:1433. It holds no real data and may be broken freely.
+It starts empty whenever the workload is started again: run db reset then.
+
+    db migrate          run the files of /project/db/migrations not run yet, in name order
+    db reset            drop the database, run every migration, then db/seed.sql
+    db query "<sql>"    run T-SQL and print the result
+    db status           which migrations have run
+
+Applications connect with the connection string in $DEV_DB_CONNECTION. A migration that has run is
+never edited: write a new file (or use db reset while it is still being designed)."""
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+NAME = os.environ.get('DEV_DB_NAME') or sys.exit('This server has no development database')
+FOLDER = Path('/project/db')
+HISTORY = 'dbo.schema_migrations'
+
+
+def sqlcmd(*args, database=NAME, quiet=False):
+    done = subprocess.run(['sqlcmd', '-C', '-b', '-I', '-l', '10', '-d', database, *args], text=True, capture_output=True)
+    if done.returncode:
+        said = (done.stdout + done.stderr).strip() or f'sqlcmd failed ({done.returncode})'
+        # The server starts empty whenever its container is made again.
+        sys.exit(said + (f'\n{NAME} does not exist yet: run `db reset`' if 'Cannot open database' in said else ''))
+    if not quiet and done.stdout.strip():
+        print(done.stdout.rstrip())
+    return done.stdout
+
+
+def applied():
+    listed = sqlcmd('-h', '-1', '-W', '-Q', f"set nocount on; if object_id('{HISTORY}') is not null select name from {HISTORY}", quiet=True)
+    return set(listed.split('\n')) - {''}
+
+
+def migrate():
+    sqlcmd('-Q', f"if db_id('{NAME}') is null create database [{NAME}]", database='master', quiet=True)
+    sqlcmd('-Q', f"if object_id('{HISTORY}') is null create table {HISTORY} "
+                 '(name nvarchar(200) primary key, applied_at datetime2 not null default sysutcdatetime())', quiet=True)
+    done, count = applied(), 0
+    for path in sorted((FOLDER / 'migrations').glob('*.sql')):
+        if path.name not in done:
+            print(f'running {path.name}', flush=True)
+            sqlcmd('-i', str(path))
+            sqlcmd('-Q', f"insert {HISTORY} (name) values (N'{path.name.replace(chr(39), chr(39) * 2)}')", quiet=True)
+            count += 1
+    print(f'{NAME}: {count} migrations run, {len(done)} already there')
+
+
+def main():
+    command = sys.argv[1:2]
+    if command == ['migrate']:
+        migrate()
+    elif command == ['reset']:
+        sqlcmd('-Q', f"if db_id('{NAME}') is not null begin alter database [{NAME}] set single_user with rollback immediate; "
+                     f'drop database [{NAME}] end', database='master', quiet=True)
+        migrate()
+        if (FOLDER / 'seed.sql').exists():
+            sqlcmd('-i', str(FOLDER / 'seed.sql'), quiet=True)
+            print('seed.sql loaded')
+    elif command == ['query'] and len(sys.argv) == 3:
+        sqlcmd('-W', '-Q', sys.argv[2])
+    elif command == ['status']:
+        done = applied()
+        for path in sorted((FOLDER / 'migrations').glob('*.sql')):
+            print('done   ' if path.name in done else 'waiting', path.name)
+    else:
+        sys.exit(__doc__)
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,16 @@
+serena_dev:
+  url: http://127.0.0.1:9124/mcp
+  headers: {Authorization: "Bearer ${MCP_SERENA_DEV_TOKEN}"}
+  profiles:
+    read:
+      tools: ["get_symbols_overview", "find_symbol", "find_referencing_symbols", "search_for_pattern", "list_dir", "read_file"]
+    edit:
+      effect: compute
+      tools: ["replace_symbol_body", "replace_content", "create_text_file"]
+    build:
+      effect: compute
+      tools: ["execute_shell_command"]
+  call_timeout_s: 300
+  hint: "serena_dev_* tools work in one software project in its own container, not in /workspace: its files are only reachable through them, by paths relative to the project root, and nothing leaves it. In serena_dev_execute_shell_command, `check [folder]` builds and tests, `serve start <name> --port <port> -- <command>` runs a server in the background, `db migrate`, `db reset` and `db query \"<sql>\"` use the project's own SQL Server; commit finished steps with git."
+  descriptions: {"execute_shell_command": "Run a shell command in the project (or in `cwd`) and return its output and return code. It is stopped after 4 minutes; use `serve start` for anything that keeps running."}
+  hide_args: {"execute_shell_command": ["max_answer_chars", "capture_stderr"]}

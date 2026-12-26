@@ -1,5 +1,6 @@
 serena_python:
   url: http://127.0.0.1:9121/mcp
+  headers: {Authorization: "Bearer ${MCP_SERENA_PYTHON_TOKEN}"}
   profiles:
     read:
       tools: ["get_symbols_overview", "find_symbol", "find_referencing_symbols", "find_implementations", "find_declaration", "get_diagnostics_for_file", "read_file", "list_dir", "find_file", "search_for_pattern"]

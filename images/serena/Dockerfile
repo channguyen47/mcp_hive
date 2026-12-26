@@ -6,10 +6,15 @@ RUN python -m venv /opt/serena && \
     /opt/serena/bin/pip install --no-cache-dir --require-hashes -r /tmp/build-requirements.lock && \
     /opt/serena/bin/pip install --no-cache-dir --require-hashes --no-build-isolation -r /tmp/requirements.lock && \
     rm /tmp/requirements.lock /tmp/build-requirements.lock
-ENV PATH=/opt/serena/bin:$PATH PYRIGHT_PYTHON_IGNORE_WARNINGS=1 PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+# The command time limit (shell.py says why). A new Serena version stops the build here.
+COPY shell.py /tmp/shell.py
+RUN target=/opt/serena/lib/python3.13/site-packages/serena/util/shell.py && \
+    echo "2969f68c486b39120b34ff136af4bcde8bfbedc792e2e5dd0925f97f4eb31ef8  $target" | sha256sum --check && \
+    cp /tmp/shell.py "$target" && rm /tmp/shell.py
+ENV PATH=/opt/serena/bin:$PATH PYRIGHT_PYTHON_IGNORE_WARNINGS=1 PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 SERENA_USAGE_REPORTING=false
 ENV HOME=/serena-home SERENA_HOME=/serena-home
 COPY serena_config.yml read.yml build.yml /etc/serena/
-COPY entrypoint.sh /usr/local/bin/serena-entrypoint
+COPY --chmod=0755 entrypoint.sh /usr/local/bin/serena-entrypoint
 USER 1000:1000
 ENTRYPOINT ["/usr/local/bin/serena-entrypoint"]
 
@@ -23,7 +28,7 @@ RUN --mount=type=bind,from=python-base,source=/usr/lib/x86_64-linux-gnu,target=/
         cp -L "/python-deps/$lib" /usr/local/lib/; \
     done && ldconfig && python -c 'import ssl, sqlite3, ctypes, bz2, lzma' 
 COPY --from=python /opt/serena /opt/serena
-ENV PATH=/opt/serena/bin:$PATH PYRIGHT_PYTHON_IGNORE_WARNINGS=1 PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+ENV PATH=/opt/serena/bin:$PATH PYRIGHT_PYTHON_IGNORE_WARNINGS=1 PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 SERENA_USAGE_REPORTING=false
 ENV DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1 DOTNET_NOLOGO=1 NUGET_PACKAGES=/opt/nuget
 ENV SERENA_HOME=/opt/serena-dependencies
 COPY --from=sample / /opt/sample/
@@ -36,10 +41,10 @@ COPY --from=dotnet-deps /opt/sample/Sample.Tests/packages.lock.json /Sample.Test
 
 FROM dotnet-deps AS dotnet
 RUN dotnet restore /opt/sample/Sample.slnx --locked-mode && rm -rf /opt/sample && \
-    mkdir -p /opt/serena-dependencies && serena download-ls-dependencies csharp dart && chmod -R a+rX /opt/serena-dependencies && \
+    mkdir -p /opt/serena-dependencies && serena download-ls-dependencies csharp && chmod -R a+rX /opt/serena-dependencies && \
     chown -R 1000:1000 /opt/nuget
 COPY serena_config.yml read.yml build.yml /etc/serena/
-COPY entrypoint.sh /usr/local/bin/serena-entrypoint
+COPY --chmod=0755 entrypoint.sh /usr/local/bin/serena-entrypoint
 ENV HOME=/serena-home SERENA_HOME=/serena-home DOTNET_CLI_HOME=/serena-home
 USER 1000:1000
 ENTRYPOINT ["/usr/local/bin/serena-entrypoint"]

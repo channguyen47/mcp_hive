@@ -1,9 +1,13 @@
 serena_build_dotnet:
   url: http://127.0.0.1:9123/mcp
+  headers: {Authorization: "Bearer ${MCP_SERENA_BUILD_DOTNET_TOKEN}"}
   profiles:
     read:
       tools: ["get_symbols_overview", "find_symbol", "find_referencing_symbols", "find_implementations", "find_declaration", "get_diagnostics_for_file", "read_file", "list_dir", "find_file", "search_for_pattern"]
     edit:
       effect: compute
-      tools: ["replace_symbol_body", "insert_after_symbol", "insert_before_symbol", "rename_symbol", "safe_delete_symbol", "replace_content", "create_text_file", "execute_shell_command"]
+      tools: ["replace_symbol_body", "insert_after_symbol", "insert_before_symbol", "rename_symbol", "safe_delete_symbol", "replace_content", "create_text_file"]
+    build:
+      effect: compute
+      tools: ["execute_shell_command"]
   call_timeout_s: 300

@@ -1,0 +1,104 @@
+#!/opt/serena/bin/python
+"""Run a program that keeps running, such as a web server, in the background.
+
+    serve start <name> [--port N] -- <command>   start it (again); with --port, wait until it listens
+    serve logs <name>                            the end of its output
+    serve stop <name>                            stop it and everything it started
+    serve list                                   what runs"""
+import os
+from pathlib import Path
+import signal
+import socket
+import subprocess
+import sys
+import time
+
+STATE = Path('/tmp/serve')
+
+
+def pid_of(name):
+    try:
+        pid = int((STATE / f'{name}.pid').read_text())
+        os.killpg(pid, 0)
+        return pid
+    except (OSError, ValueError):
+        return None
+
+
+def stop(name):
+    pid = pid_of(name)
+    if pid:
+        os.killpg(pid, signal.SIGTERM)
+        for _ in range(50):
+            if not pid_of(name):
+                break
+            time.sleep(0.1)
+        else:
+            os.killpg(pid, signal.SIGKILL)
+    (STATE / f'{name}.pid').unlink(missing_ok=True)
+    return bool(pid)
+
+
+def logs(name, lines=40):
+    path = STATE / f'{name}.log'
+    return '\n'.join(path.read_text(errors='replace').splitlines()[-lines:]) if path.exists() else '(no output)'
+
+
+def listens(port):
+    for host in ('127.0.0.1', '::1'):
+        try:
+            socket.create_connection((host, port), 1).close()
+            return True
+        except OSError:
+            pass
+    return False
+
+
+def start(name, args):
+    port = None
+    if args[:1] == ['--port']:
+        port, args = int(args[1]), args[2:]
+    if args[:1] != ['--'] or len(args) < 2:
+        sys.exit(__doc__)
+    stop(name)
+    if port and listens(port):
+        sys.exit(f'Port {port} is already in use; `serve list` shows what runs')
+    command = args[1] if len(args) == 2 else args[1:]
+    with open(STATE / f'{name}.log', 'w') as out:
+        process = subprocess.Popen(command, shell=isinstance(command, str), stdin=subprocess.DEVNULL,
+                                   stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
+    (STATE / f'{name}.pid').write_text(str(process.pid))
+    end = time.monotonic() + (90 if port else 2)
+    while time.monotonic() < end:
+        if process.poll() is not None:
+            sys.exit(f'{name} ended with code {process.returncode}:\n{logs(name)}')
+        if port and listens(port):
+            break
+        time.sleep(0.3)
+    else:
+        if port:
+            stop(name)
+            sys.exit(f'{name} did not listen on port {port} within 90 s, and was stopped:\n{logs(name)}')
+    print(f'{name} runs' + (f' on http://127.0.0.1:{port}' if port else '') + f'; `serve logs {name}` shows its output')
+
+
+def main():
+    STATE.mkdir(exist_ok=True)
+    command, name = sys.argv[1:2], (sys.argv[2] if len(sys.argv) > 2 else '')
+    if command == ['list']:
+        running = [p.stem for p in sorted(STATE.glob('*.pid')) if pid_of(p.stem)]
+        print('\n'.join(running) or 'nothing runs')
+    elif not name.replace('-', '').replace('_', '').isalnum():
+        sys.exit(__doc__)
+    elif command == ['start']:
+        start(name, sys.argv[3:])
+    elif command == ['logs']:
+        print(logs(name))
+    elif command == ['stop']:
+        print(f'{name} stopped' if stop(name) else f'{name} was not running')
+    else:
+        sys.exit(__doc__)
+
+
+if __name__ == '__main__':
+    main()

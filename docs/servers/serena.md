@@ -10,7 +10,7 @@
 
 Roslyn's design-time build writes `obj/` and may execute project code. Its input is always a dedicated sample copy, and the read variant has logical read-only context and network isolation. The original sample is excluded from the C# containers. Each Serena process has a separate `SERENA_HOME` and a trusted external project configuration generated before project activation. The contexts force the tools interface and disable project switching. Dashboard and GUI logging are disabled.
 
-The image pins Serena 2.1.0, Pyright 1.1.403, exact Roslyn version and Dart SDK 3.7.1 via upstream SHA-256 checks. Python dependencies use hash-locked requirements, including build-time dependencies. The .NET 10 SDK base is pinned by image digest. NuGet manifests pin exact direct versions and lock transitive versions/content hashes. The .NET image prepares the sample package cache and language server dependencies during image build. Set `PROJECT_RESTORE_TARGET` in a new C# manifest to the project-relative solution or project file. The analysis variant restores from the image cache, and the build variant can restore additional locked packages through the registry allowlist. Flutter gets its own future image.
+The image pins Serena 2.1.0, Pyright 1.1.403, exact Roslyn version and Dart SDK 3.7.1 via upstream SHA-256 checks. Python dependencies use hash-locked requirements, including build-time dependencies. The .NET 10 SDK base is pinned by image digest. NuGet manifests pin exact direct versions and lock transitive versions/content hashes. The .NET image prepares the sample package cache and language server dependencies during image build. Set `PROJECT_RESTORE_TARGET` in a new C# manifest to the project-relative solution or project file. The analysis variant restores from the image cache, and the build variant can restore additional locked packages through the registry allowlist. Flutter, React/TypeScript and SQL Server are in the [development server](serena_dev.md).
 
 ## Start and test
 
@@ -37,6 +37,8 @@ Review [validation and measurements](../validation.md). For ongoing usage, sampl
 
 ## Troubleshooting
 
+- **401 Unauthorized.** The client sends no token, or another server's. Compare with `bin/mcpctl token <server>`. If a correct token is refused, check that `ylan-mcp-keys` runs, then `bin/mcpctl apply`.
+- **A server does not start.** `mcpctl` names the file under `failed/` in the state directory that holds its output.
 - **Docker credential helper fails in WSL.** Use the empty `DOCKER_CONFIG` created by the repository scripts. Verify it contains only `{}` as `config.json`.
 - **Port already in use.** Check `ss -ltnp`. Choose a free port in the manifest only if the YLAN endpoint change is intentional, then regenerate the table/snippet and update YLAN.
 - **ToolHive state publication error.** Keep `YLAN_MCP_STATE_DIR` on the Linux filesystem instead of a Windows drive. The default path is private and persistent for the invoking user.

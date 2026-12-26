@@ -1,0 +1,5 @@
+#!/bin/sh
+# Install the project's packages before Serena starts, so that symbols work from the first call.
+# Standard output is the MCP channel. A project left broken must not keep the server from starting.
+timeout 150 check --install </dev/null >&2 || echo "WARNING: some packages were not installed; symbols may be incomplete" >&2
+exec /usr/local/bin/serena-entrypoint "$@"

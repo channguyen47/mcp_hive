@@ -7,7 +7,7 @@
   "proxy_mode": "streamable-http",
   "image": {
     "reference": "ylan-mcp/serena-dotnet:2.1.0",
-    "id": "sha256:d116e56f3109e4f86746c7d0cea2e2af709c17abce6f8b30f6c97df262659552"
+    "id": "sha256:9697e9b1eca5e1a8a1a8f10c21c22ba05bdd935f825cfc71ad4f2d4909b13ee5"
   },
   "resources": {
     "memory_mib": 2048,
@@ -44,7 +44,7 @@
   "secrets": {},
   "args": [
     "/etc/serena/read.yml",
-    "120"
+    "100"
   ],
   "profiles": {
     "read": {
