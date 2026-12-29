@@ -27,7 +27,7 @@ During the first successful build/edit/test run, sampled peaks were 490.2 MiB RA
 
 ## Residual risks and follow-up
 
-- Loopback is a network boundary, not an identity boundary, so each endpoint also requires its own token (added 2026-12-26). A token lasts 365 days, and mcpctl makes a new one in its last 30 days, which must then be copied to YLAN. Until it expires, whoever can read the state directory or YLAN's environment can use it.
+- Loopback is a network boundary, not an identity boundary, so each endpoint also requires its own token (added 2026-12-26). A token lasts 30 days (365 until 2026-12-29), and mcpctl makes a new one in its last 7 days, which must then be copied to YLAN. Until it expires, whoever can read the state directory or YLAN's environment can use it.
 - The build variant can execute arbitrary code in its own container, change its disposable workspace and reach approved package registries. Allowed services can still be used as data-transfer destinations. Roslyn analysis can execute project code during design-time builds, even in the logical read variant. Use only dedicated reviewed copies.
 - Docker access is privileged on the host. The patch must be reviewed and rebased when ToolHive changes. The selected Envoy backend uses a recently added dynamic forward proxy resolved-address restriction feature. Review its security/release notes and repeat network tests when upgrading. The policy applies individual limits before startup and daemon-created Docker network isolation must be supported on the actual runtime.
 - The host ToolHive proxy processes are local and not Docker containers. Record their host resource usage as part of production capacity budgeting. Resource limits are per application/helper container, and the production GPU/PostgreSQL host has not been measured.
@@ -160,3 +160,13 @@ On the same WSL2 host, after a reboot, with `tests/dev.py`, `tests/smoke.py`, `t
 Startup took 17 to 30 s. Memory after the tests was about 0.9 to 1.0 GiB for the workload and 0.65 GiB for SQL Server. The tool schemas are about 3,000 tokens (characters / 4). Peak memory under an agent's load has not been measured.
 
 After the reboot the containers came back and the ToolHive proxies did not; `mcpctl apply` restored them. One `apply serena_dotnet` did not finish within 100 s while a 10 GB image was being unpacked. Five later recoveries of that server succeeded, so disk load is the likely cause, but it is not proven. The systemd units have not been installed.
+
+## Container UID and token life, 2026-12-29
+
+The four Serena servers run as `20001:20001` instead of `1000:1000`, which was also the host account's UID, from rebuilt images. Tokens last 30 days instead of 365, and the signing key was replaced. `tests/dev.py`, `tests/smoke.py`, `tests/security.py` (which now checks that the container's UID and GID are not the host account's) and `tests/validate_manifests.py` all passed.
+
+- Existing project copies were given to the new UID with their content and git history intact.
+- A token signed with the earlier key, and one server's token on another server, were refused (401).
+- `reset`, tried on a separate workspace folder, moved the earlier copy to `archive/` as the host account's own files and made a new copy for the container.
+- Changing only the manifest's UID does not work: Flutter and the project's Python belong to the UID the image was built with.
+- Renewal, tried with a simulated clock: a token is kept on day 22 and replaced on day 24.

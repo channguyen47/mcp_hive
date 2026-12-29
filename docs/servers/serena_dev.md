@@ -38,6 +38,6 @@ In YLAN: paste [ylan/serena_dev.yaml](../../ylan/serena_dev.yaml) under `mcp.ser
 - **The database starts empty each time the workload is started again.** `check` runs the migrations; `db reset` also loads the seed data. Never put real data in it.
 - **Licence.** Starting it accepts Microsoft's licence for SQL Server Developer edition (`ACCEPT_EULA=Y`), which does not allow production use.
 - **No Android, iOS or desktop builds:** Flutter runs its tests and builds for the web.
-- **Nothing is published.** No port of a running application is reachable from the host, and there is no release step yet: take the result from the project folder.
+- **Nothing is published.** No port of a running application is reachable from the host, and there is no release step yet: take the result from the project folder. It belongs to the container's UID (20001), so copy files out of it rather than changing them there. Do not run git, npm or a build in it on the host: what the agent left there would run as you. Copies under `archive/` belong to your account.
 - **Risk.** The agent can run any command in its container and reach the package registries in `profile.json`, which could also carry data out. Give it only code that may leave the machine.
 - **Memory.** Limits add up to about 9 GiB with the database and helpers; about 1.7 GiB was in use after the tests.

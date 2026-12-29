@@ -1,6 +1,6 @@
 # Boot integration
 
-Use a dedicated non-root service account that can access the Docker runtime and own the dedicated sample workspace copies. The default identity of the Serena workload images is `1000:1000`. On production select the manifest resource UID/GID and filesystem ownership to match the dedicated account. Store the private Linux ToolHive state under that account's home or set `YLAN_MCP_STATE_DIR` consistently in the unit and manual lifecycle commands.
+Use a dedicated non-root service account that can access the Docker runtime and is used for nothing else. The Serena images run as `20001:20001`; make sure no account or group on the host has that ID (`getent passwd 20001; getent group 20001`). `mcpctl` gives the workspace folders to that UID itself. To use another ID, change it in both Serena Dockerfiles and the manifests, then rebuild: the images' tool folders belong to it. Store the private Linux ToolHive state under that account's home or set `YLAN_MCP_STATE_DIR` consistently in the unit and manual lifecycle commands.
 
 Install the patched ToolHive and load the reviewed images using the service account before installing this unit. Replace `User`, `Group`, `WorkingDirectory`, and the `ExecStart`/`ExecStop` paths with the actual deployment values. The service requires Docker, runs the same idempotent manifest application and stops these workloads when the service stops. It does not start or modify the YLAN API, GPU engine, or PostgreSQL.
 

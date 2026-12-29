@@ -37,7 +37,7 @@ Review [validation and measurements](../validation.md). For ongoing usage, sampl
 
 ## Troubleshooting
 
-- **401 Unauthorized.** The client sends no token, or another server's. Compare with `bin/mcpctl token <server>`. If a correct token is refused, check that `ylan-mcp-keys` runs, then `bin/mcpctl apply`.
+- **401 Unauthorized.** The client sends no token, or another server's. Compare with `bin/mcpctl token <server>`. A token lasts 30 days: when it is renewed, copy the new one to YLAN and restart YLAN. If a correct token is refused, check that `ylan-mcp-keys` runs, then `bin/mcpctl apply`.
 - **A server does not start.** `mcpctl` names the file under `failed/` in the state directory that holds its output.
 - **Docker credential helper fails in WSL.** Use the empty `DOCKER_CONFIG` created by the repository scripts. Verify it contains only `{}` as `config.json`.
 - **Port already in use.** Check `ss -ltnp`. Choose a free port in the manifest only if the YLAN endpoint change is intentional, then regenerate the table/snippet and update YLAN.

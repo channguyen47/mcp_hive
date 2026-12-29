@@ -3,6 +3,7 @@
 import argparse
 from importlib.machinery import SourceFileLoader
 import json
+import os
 from pathlib import Path
 import socket
 import subprocess
@@ -39,7 +40,7 @@ def main():
         for name in targets:
             m = manifests[name]
             run([str(ROOT / 'bin/mcpctl'), 'verify', name])
-            exec_python(name, "import os; assert os.getuid() > 0; "
+            exec_python(name, f"import os; assert os.getuid() not in (0, {os.getuid()}) and os.getgid() != {os.getgid()}; "
                         "assert 'NoNewPrivs:\\t1' in open('/proc/self/status').read(); "
                         "assert not os.path.exists('/var/run/docker.sock')")
             denied(name, f"from pathlib import Path\ntry:\n Path({str(sentinel)!r}).read_text()\nexcept OSError:\n pass\nelse:\n raise AssertionError('host file readable')", 'host file read')

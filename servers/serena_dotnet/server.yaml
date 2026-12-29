@@ -7,12 +7,12 @@
   "proxy_mode": "streamable-http",
   "image": {
     "reference": "ylan-mcp/serena-dotnet:2.1.0",
-    "id": "sha256:9697e9b1eca5e1a8a1a8f10c21c22ba05bdd935f825cfc71ad4f2d4909b13ee5"
+    "id": "sha256:56d29218b95f6bc57ffac7630de909069e9a1f4277828bd6e9754ee04148ec43"
   },
   "resources": {
     "memory_mib": 2048,
     "cpu_millis": 1000,
-    "user": "1000:1000"
+    "user": "20001:20001"
   },
   "network": "none",
   "permission_profile": "profile.json",

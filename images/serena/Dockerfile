@@ -15,7 +15,7 @@ ENV PATH=/opt/serena/bin:$PATH PYRIGHT_PYTHON_IGNORE_WARNINGS=1 PYTHONUNBUFFERED
 ENV HOME=/serena-home SERENA_HOME=/serena-home
 COPY serena_config.yml read.yml build.yml /etc/serena/
 COPY --chmod=0755 entrypoint.sh /usr/local/bin/serena-entrypoint
-USER 1000:1000
+USER 20001:20001
 ENTRYPOINT ["/usr/local/bin/serena-entrypoint"]
 
 FROM mcr.microsoft.com/dotnet/sdk:10.0-noble@sha256:cfc63bfc6fbaab90db58e073df75f84b89b19fae78dcd685e4f4ab60a2de1e17 AS dotnet-deps
@@ -42,9 +42,9 @@ COPY --from=dotnet-deps /opt/sample/Sample.Tests/packages.lock.json /Sample.Test
 FROM dotnet-deps AS dotnet
 RUN dotnet restore /opt/sample/Sample.slnx --locked-mode && rm -rf /opt/sample && \
     mkdir -p /opt/serena-dependencies && serena download-ls-dependencies csharp && chmod -R a+rX /opt/serena-dependencies && \
-    chown -R 1000:1000 /opt/nuget
+    chown -R 20001:20001 /opt/nuget
 COPY serena_config.yml read.yml build.yml /etc/serena/
 COPY --chmod=0755 entrypoint.sh /usr/local/bin/serena-entrypoint
 ENV HOME=/serena-home SERENA_HOME=/serena-home DOTNET_CLI_HOME=/serena-home
-USER 1000:1000
+USER 20001:20001
 ENTRYPOINT ["/usr/local/bin/serena-entrypoint"]

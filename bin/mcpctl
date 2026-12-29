@@ -33,7 +33,7 @@ NOT_COPIED = {'.git', 'node_modules', '.venv', '.dart_tool', '__pycache__'}
 KEYS_NAME, KEYS_PORT = 'ylan-mcp-keys', 9119
 KEYS_URL = f'http://127.0.0.1:{KEYS_PORT}'
 KEYS_IMAGE = 'envoyproxy/envoy:distroless-v1.39.1@sha256:eb2c01c13125d1629637cb4e4cce7207009fb7cc2c8027f9742758549d15b6f4'
-TOKEN_DAYS, RENEW_DAYS = 365, 30
+TOKEN_DAYS, RENEW_DAYS = 30, 7
 NAME = re.compile(r'[a-z][a-z0-9_]{0,23}\Z')
 DIGEST = re.compile(r'sha256:[0-9a-f]{64}\Z')
 IDENT = re.compile(r'[A-Za-z_][A-Za-z0-9_]*\Z')
@@ -263,6 +263,17 @@ def policy_for(m):
     return policy
 
 
+def give(m, path, user):
+    """Make a workspace folder and all it holds `user`'s (uid:gid). The containers do not run as the
+    account that runs mcpctl, which may not change owners itself: a container without network does."""
+    info = path.stat()
+    if f'{info.st_uid}:{info.st_gid}' == user:
+        return  # chown -R changes the top folder last, so an interrupted run is done again
+    run(['docker', 'run', '--rm', '--network', 'none', '--user', '0:0', '--cap-drop', 'ALL', '--cap-add', 'CHOWN',
+         '--cap-add', 'DAC_READ_SEARCH', '--security-opt', 'no-new-privileges:true', '--volume', f'{path}:/folder',
+         '--entrypoint', 'chown', m['image']['id'], '--recursive', '--no-dereference', user, '/folder'], capture=True)
+
+
 def prepare(m):
     for copy in m['copies']:
         src, dest = resolve(copy['source']), resolve(copy['destination'])
@@ -287,6 +298,8 @@ def prepare(m):
         # .git are its own, and never leave the container's mount.
         if mount['read_only']:
             check_tree(src)
+        else:
+            give(m, src, m['resources']['user'])
 
 
 # --- tokens -------------------------------------------------------------------------------------
@@ -317,7 +330,9 @@ def token(name):
     if path.exists():
         saved = path.read_text().strip()
         header, claims = (json.loads(base64.urlsafe_b64decode(part + '=' * (-len(part) % 4))) for part in saved.split('.')[:2])
-        if header['kid'] == jwk['kid'] and claims['exp'] - now > RENEW_DAYS * 86400:
+        # One made when tokens lasted longer is replaced too.
+        if (header['kid'] == jwk['kid'] and claims['exp'] - now > RENEW_DAYS * 86400
+                and claims['exp'] - claims['iat'] <= TOKEN_DAYS * 86400):
             return saved
         print(f'{name}: new token; update {token_variable(name)} in YLAN', file=sys.stderr)
     claims = {'iss': KEYS_URL, 'aud': name, 'sub': 'ylan', 'iat': now, 'exp': now + TOKEN_DAYS * 86400}
@@ -563,6 +578,8 @@ def reset(m):
         dest = resolve(copy['destination'])
         if dest.exists():
             archive.mkdir(parents=True, exist_ok=True)
+            # Back to this account, which may only move and later delete what is its own.
+            give(m, dest, f'{os.getuid()}:{os.getgid()}')
             dest.rename(archive / dest.name)
             print(f'{m["name"]}: earlier work kept in {archive / dest.name}')
     apply(m)

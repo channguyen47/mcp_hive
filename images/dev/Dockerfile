@@ -31,10 +31,10 @@ RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm && ln -s ../
 COPY --from=playwright /ms-playwright /tmp/ms-playwright
 RUN mkdir /ms-playwright && mv /tmp/ms-playwright/chromium_headless_shell-* /ms-playwright/ && rm -rf /tmp/ms-playwright
 COPY --from=downloads /opt/sqlcmd/sqlcmd /usr/local/bin/sqlcmd
-COPY --from=downloads --chown=1000:1000 /opt/flutter /opt/flutter
+COPY --from=downloads --chown=20001:20001 /opt/flutter /opt/flutter
 # The project's Python, apart from Serena's own: the agent may install packages into it.
-COPY --chown=1000:1000 requirements.lock /opt/project-python/requirements.lock
-RUN chown 1000:1000 /opt/project-python
+COPY --chown=20001:20001 requirements.lock /opt/project-python/requirements.lock
+RUN chown 20001:20001 /opt/project-python
 ENV PATH=/opt/agent/bin:/opt/project-python/bin:/opt/flutter/bin:$PATH \
     NUGET_PACKAGES=/cache/nuget PUB_CACHE=/cache/pub npm_config_cache=/cache/npm PIP_CACHE_DIR=/cache/pip \
     npm_config_update_notifier=false npm_config_fund=false npm_config_audit=false PIP_DISABLE_PIP_VERSION_CHECK=1 \
@@ -44,8 +44,8 @@ ENV PATH=/opt/agent/bin:/opt/project-python/bin:/opt/flutter/bin:$PATH \
 RUN SERENA_HOME=/opt/serena-dependencies serena download-ls-dependencies typescript && \
     mkdir -p /opt/serena-dependencies/language_servers/static/DartLanguageServer && \
     ln -s /opt/flutter/bin/cache/dart-sdk /opt/serena-dependencies/language_servers/static/DartLanguageServer/dart-sdk && \
-    chown -R 1000:1000 /opt/serena-dependencies && rm -rf /cache /root/.npm
-USER 1000:1000
+    chown -R 20001:20001 /opt/serena-dependencies && rm -rf /cache /root/.npm
+USER 20001:20001
 RUN /usr/local/bin/python3 -m venv /opt/project-python && \
     PIP_NO_CACHE_DIR=1 /opt/project-python/bin/pip install --quiet --require-hashes -r /opt/project-python/requirements.lock && \
     export HOME=/tmp/home && flutter --version && node --version && sqlcmd --version && dart --version && rm -rf /tmp/home
@@ -56,5 +56,5 @@ RUN apt-get update --snapshot 20261220T000000Z && \
 COPY --chmod=0755 bin/ /opt/agent/bin/
 COPY --chmod=0755 start /opt/agent/start
 COPY --chmod=0644 dev.yml /etc/serena/dev.yml
-USER 1000:1000
+USER 20001:20001
 ENTRYPOINT ["/usr/bin/tini", "--", "/opt/agent/start"]

@@ -7,12 +7,12 @@
   "proxy_mode": "streamable-http",
   "image": {
     "reference": "ylan-mcp/dev:1",
-    "id": "sha256:320667a755c5251ccd6f159a216a88097c1c0f99503e6b0105ed483d8f8b0c38"
+    "id": "sha256:251ba14731aa2f02d6b413fb2c2edd138ac89a13d0af3863d653665475403991"
   },
   "resources": {
     "memory_mib": 6144,
     "cpu_millis": 4000,
-    "user": "1000:1000"
+    "user": "20001:20001"
   },
   "network": "bridge",
   "permission_profile": "profile.json",
